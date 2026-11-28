@@ -12,7 +12,7 @@ const {
 
 test("uses the N-API better-sqlite3 generation that replaces the Node 24 ObjectWrap path", () => {
   const { version } = require("better-sqlite3/package.json");
-  assert.equal(version, "13.0.3");
+  assert.equal(version, "13.2.0");
 });
 
 test("selects the platform-specific N-API prebuild", () => {
