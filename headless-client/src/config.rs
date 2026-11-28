@@ -2,6 +2,8 @@
 //! overrides (`TALKTOME_<SECTION>_<KEY>`).
 
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -10,6 +12,7 @@ use serde_json::Value;
 
 pub const DEFAULT_CONFIG_DIR: &str = "/etc/talktome-headless";
 pub const ENV_PREFIX: &str = "TALKTOME_";
+const MAX_CONFIG_FILE_BYTES: usize = 2 * 1024 * 1024;
 /// Placeholder used for secrets in API output; sending it back keeps the
 /// stored value.
 pub const REDACTED: &str = "********";
@@ -939,9 +942,7 @@ fn parse_env_value(raw: &str) -> Value {
 
 /// Loads, merges and validates the configuration for a file path.
 pub fn load_from_path(path: &Path) -> Result<LoadedConfig> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("cannot read configuration {}", path.display()))?;
-    let mut doc = parse_document(path, &text)?;
+    let mut doc = read_document(path)?;
     apply_env_overrides(&mut doc, std::env::vars());
     let mut config = from_document(doc)?;
     if config.instance == "default" || config.instance.is_empty() {
@@ -1142,6 +1143,7 @@ pub fn write_document(path: &Path, doc: &Value) -> Result<()> {
     let mut doc = doc.clone();
     strip_nulls(&mut doc);
     let text = render_document(path, &doc)?;
+    validate_file_size(path, text.len())?;
     let tmp = path.with_extension(format!(
         "{}.tmp",
         path.extension().and_then(|e| e.to_str()).unwrap_or("cfg")
@@ -1182,9 +1184,28 @@ pub fn update_values(path: &Path, values: &[(&str, &str, Value)]) -> Result<()> 
 /// Reads the raw configuration document currently stored in `path` (without
 /// environment overrides).
 pub fn read_document(path: &Path) -> Result<Value> {
-    let text = std::fs::read_to_string(path)
+    let mut bytes = Vec::new();
+    File::open(path)
+        .and_then(|file| {
+            file.take((MAX_CONFIG_FILE_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+        })
         .with_context(|| format!("cannot read configuration {}", path.display()))?;
-    parse_document(path, &text)
+    validate_file_size(path, bytes.len())?;
+    let text = std::str::from_utf8(&bytes)
+        .with_context(|| format!("configuration {} is not valid UTF-8", path.display()))?;
+    parse_document(path, text)
+}
+
+fn validate_file_size(path: &Path, bytes: usize) -> Result<()> {
+    if bytes > MAX_CONFIG_FILE_BYTES {
+        bail!(
+            "configuration {} exceeds the {} byte limit",
+            path.display(),
+            MAX_CONFIG_FILE_BYTES
+        );
+    }
+    Ok(())
 }
 
 impl Config {
@@ -1712,6 +1733,30 @@ mod tests {
             );
         }
         assert!(render_document(Path::new("x.yaml"), &doc).is_err());
+    }
+
+    #[test]
+    fn configuration_files_enforce_the_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = minimal_json();
+        for filename in ["cam.toml", "cam.json"] {
+            let path = dir.path().join(filename);
+            let mut at_limit = render_document(&path, &document).unwrap().into_bytes();
+            at_limit.resize(MAX_CONFIG_FILE_BYTES, b' ');
+            std::fs::write(&path, &at_limit).unwrap();
+            assert_eq!(read_document(&path).unwrap(), document);
+
+            let mut oversized = document.clone();
+            oversized["instance"] = Value::String("a".repeat(MAX_CONFIG_FILE_BYTES));
+            let error = write_document(&path, &oversized).unwrap_err();
+            assert!(error.to_string().contains("byte limit"));
+            assert_eq!(std::fs::read(&path).unwrap(), at_limit);
+
+            at_limit.push(b' ');
+            std::fs::write(&path, at_limit).unwrap();
+            let error = load_from_path(&path).unwrap_err();
+            assert!(error.to_string().contains("byte limit"));
+        }
     }
 
     #[test]
