@@ -145,6 +145,7 @@ const adminActionDialogLabel = document.getElementById('admin-action-dialog-labe
 const adminActionDialogInput = document.getElementById('admin-action-dialog-input');
 const adminActionDialogPasswordToggle = document.getElementById('admin-action-dialog-password-toggle');
 const adminActionDialogError = document.getElementById('admin-action-dialog-error');
+const adminActionDialogClose = document.getElementById('admin-action-dialog-close');
 const adminActionDialogCancel = document.getElementById('admin-action-dialog-cancel');
 const adminActionDialogAlternative = document.getElementById('admin-action-dialog-alternative');
 const adminActionDialogConfirm = document.getElementById('admin-action-dialog-confirm');
@@ -187,6 +188,7 @@ function openAdminActionDialog({
   confirmLabel = 'Confirm',
   cancelLabel = 'Cancel',
   alternativeLabel = '',
+  closeInHeader = false,
   danger = false,
   required = false,
   minLength = 0,
@@ -225,7 +227,8 @@ function openAdminActionDialog({
     adminActionDialogPasswordToggle.setAttribute('aria-label', 'Show password');
     adminActionDialogPasswordToggle.title = 'Show password';
     adminActionDialogCancel.textContent = cancelLabel;
-    adminActionDialogCancel.classList.toggle('is-hidden', !canCancel);
+    adminActionDialogCancel.classList.toggle('is-hidden', !canCancel || closeInHeader);
+    adminActionDialogClose.classList.toggle('is-hidden', !canCancel || !closeInHeader);
     adminActionDialogAlternative.textContent = alternativeLabel;
     adminActionDialogAlternative.classList.toggle('is-hidden', !alternativeLabel);
     adminActionDialogConfirm.textContent = confirmLabel;
@@ -297,6 +300,7 @@ adminActionDialogForm?.addEventListener('submit', (event) => {
 });
 
 adminActionDialogAlternative?.addEventListener('click', () => closeAdminActionDialog('alternative'));
+adminActionDialogClose?.addEventListener('click', () => closeAdminActionDialog(null));
 adminActionDialogCancel?.addEventListener('click', () => closeAdminActionDialog(null));
 adminActionDialog?.addEventListener('pointerdown', (event) => {
   if (event.target === adminActionDialog && activeAdminActionDialog?.canCancel) {
@@ -1642,6 +1646,7 @@ function setServerReachability(online) {
   dot.title = label;
   if (online === false) {
     setStatusText('status-summary-uptime', 'Offline');
+    renderMediaWorkerCpu(null);
   }
 }
 
@@ -1676,6 +1681,20 @@ function stopServerHealthProbe() {
 function setStatusText(id, value) {
   const element = document.getElementById(id);
   if (element) element.textContent = value;
+}
+
+function renderMediaWorkerCpu(percent) {
+  const meter = document.getElementById('status-worker-cpu-meter');
+  const gauge = document.getElementById('status-worker-cpu-gauge');
+  const unavailable = document.getElementById('status-worker-cpu-unavailable');
+  const available = Number.isFinite(percent) && percent >= 0;
+  if (meter) {
+    meter.hidden = !available;
+    if (available) meter.value = percent;
+  }
+  gauge?.style.setProperty('--gauge-fill', `${available ? Math.min(percent, 100) * 2.7 : 0}deg`);
+  if (unavailable) unavailable.hidden = available;
+  setStatusText('status-worker-cpu-value', available ? `${percent.toFixed(1)}%` : '—');
 }
 
 function formatStatusLatency(networkStats) {
@@ -1937,9 +1956,18 @@ function renderAdminStatus(payload = {}) {
             : feed.configuredAsBridge
               ? 'Bridge configured'
               : '-';
+          const missingRtp = feed.missingRtp || [];
+          const missingTracks = missingRtp.map(kind => kind === 'video' ? 'Video' : 'Audio').join(', ');
+          const rtpWarning = missingRtp.length > 0;
+          const warningLabel = `Online · No RTP received (${missingTracks})`;
+          const direction = feed.connectionType === 'bridge' ? 'Bridge → Server' : 'Client → Server';
+          const portLines = (feed.mediaPorts || []).map(({ kind, protocol, port }) => {
+            const track = kind === 'video' ? 'Video' : 'Audio';
+            return `<div>${escapeHtml(`${track} · ${String(protocol).toUpperCase()} ${port}`)}</div>`;
+          }).join('');
           return `
             <tr>
-              <td>${statusIndicatorHtml(feed)}</td>
+              <td class="${rtpWarning ? 'status-feed-rtp-warning' : ''}">${statusIndicatorHtml({ ...feed, warning: rtpWarning, warningLabel })}</td>
               <td><button type="button" class="status-primary status-user-link" onclick="openFeedFromStatus(${Number(feed.id)})" title="Open settings for ${escapeHtml(feed.name)}">${escapeHtml(feed.name)}</button></td>
               ${showProductionColumn ? '<td class="status-production-spacer" aria-hidden="true"></td>' : ''}
               <td class="status-client" title="${escapeHtml(clientLabel)}">${escapeHtml(clientLabel)}</td>
@@ -1952,10 +1980,11 @@ function renderAdminStatus(payload = {}) {
               <td title="${feed.connectionType === 'bridge' ? (feed.networkStats?.packetLossScope === 'bridge' ? 'RTP packet loss across this Bridge instance; this port has no current packet measurement' : 'RTP packet loss for this Bridge port') : 'WebRTC audio packet loss reported by this client'}">${formatStatusPacketLoss(feed.networkStats)}</td>
               <td>${feed.online ? statusTimeHtml(feed.connectedAt, { suffix: false, empty: '-' }) : '-'}</td>
               <td>${feed.online ? 'Now' : statusTimeHtml(feed.lastSeenAt, { empty: 'Never' })}</td>
+              <td class="status-feed-media-ports">${portLines ? `<div class="status-feed-media-direction">${direction}</div>${portLines}` : '-'}</td>
             </tr>
           `;
         }).join('')
-      : `<tr><td colspan="${showProductionColumn ? 13 : 12}" class="status-empty">No feeds configured.</td></tr>`;
+      : `<tr><td colspan="${showProductionColumn ? 14 : 13}" class="status-empty">No feeds configured.</td></tr>`;
   }
 
   if (statusBridgesBody) {
@@ -2025,6 +2054,7 @@ async function loadAdminStatus({ silent = false } = {}) {
     try {
       const payload = await fetchJSON('/admin/status', { cache: 'no-store' });
       setServerReachability(true);
+      renderMediaWorkerCpu(payload.mediaWorkerCpuPercent);
       updateBridgeRegistryFromStatus(payload);
       renderAdminStatus(payload);
       stopServerHealthProbe();
@@ -2090,6 +2120,9 @@ function startStatusStream() {
       console.error('Failed to parse status event:', error);
     }
   });
+  statusEventSource.addEventListener('media-worker-cpu', (event) => {
+    renderMediaWorkerCpu(JSON.parse(event.data));
+  });
   const handleExpiredSession = () => {
     adminState.isAuthenticated = false;
     adminState.isGlobalAdmin = false;
@@ -2099,6 +2132,7 @@ function startStatusStream() {
   statusEventSource.addEventListener('auth-expired', handleExpiredSession);
   statusEventSource.addEventListener('logged-out', handleExpiredSession);
   statusEventSource.addEventListener('error', () => {
+    renderMediaWorkerCpu(null);
     startServerHealthProbe();
   });
 }
@@ -2111,6 +2145,7 @@ function stopStatusStream() {
   stopServerHealthProbe();
   statusClockTimer = null;
   statusFallbackTimer = null;
+  renderMediaWorkerCpu(null);
   setServerReachability(null);
 }
 
@@ -2479,10 +2514,18 @@ function renderProductionMembers(payload) {
   `;
 }
 
-function matrixConnectButton(user = null) {
-  const hint = user ? `Connect all targets for ${user.name}` : 'Connect all users to all targets in this matrix';
-  return `<button type="button" class="matrix-connect${user ? '' : ' matrix-connect--all'}"
-    data-matrix-connect="${user ? user.id : 'all'}" data-user-name="${escapeHtml(user?.name || '')}"
+function matrixConnectButton(user = null, target = null) {
+  let hint = 'Connect all users to all targets in this matrix';
+  let scope = 'data-matrix-connect="all"';
+  if (user) {
+    hint = `Connect all targets for ${user.name}`;
+    scope = `data-matrix-connect="${user.id}" data-user-name="${escapeHtml(user.name)}"`;
+  } else if (target) {
+    hint = `Connect all users to ${target.name}`;
+    scope = `data-matrix-connect="target" data-target-type="${escapeHtml(target.targetType)}" data-target-id="${target.id}" data-target-name="${escapeHtml(target.name)}"`;
+  }
+  return `<button type="button" class="matrix-connect${user || target ? '' : ' matrix-connect--all'}"
+    ${scope}
     title="${escapeHtml(hint)}" aria-label="${escapeHtml(hint)}">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M10 13a5 5 0 0 0 7.1 0l3-3a5 5 0 0 0-7.1-7.1l-1.7 1.7M14 11a5 5 0 0 0-7.1 0l-3 3a5 5 0 0 0 7.1 7.1l1.7-1.7" />
@@ -2498,19 +2541,29 @@ async function handleMatrixConnectAll(container, button) {
   if (matrixConnectBusy || button.disabled) return;
   const production = container === productionTargetMatrixContainer;
   const productionId = production ? selectedProductionId : null;
-  const userId = button.dataset.matrixConnect === 'all' ? null : Number(button.dataset.matrixConnect);
+  const selection = button.dataset.matrixConnect;
+  const target = selection === 'target' ? {
+    targetType: button.dataset.targetType,
+    targetId: Number(button.dataset.targetId),
+  } : null;
+  const userId = selection === 'all' || target ? null : Number(selection);
   const scope = production ? selectedProductionPayload?.production?.name || 'this production' : 'this matrix';
   const subject = userId === null ? `all users in ${scope}` : button.dataset.userName;
+  const question = target
+    ? `Connect all users in ${scope} to ${button.dataset.targetName}?`
+    : `Connect all available targets for ${subject}?`;
+  const conferenceNote = !target || target.targetType === 'conference'
+    ? ' Conferences will be set to talk and listen.' : '';
   matrixConnectBusy = true;
   const disabled = [];
   try {
     const action = await adminConfirm(
-      `Connect all available targets for ${subject}? Conferences will be set to talk and listen. Existing connections are kept when connecting. Disconnect all removes the connections in this scope. Bridge-managed points are kept.`,
-      { title: 'Connect all targets', confirmLabel: 'Connect all', alternativeLabel: 'Disconnect all' }
+      `${question}${conferenceNote} Existing connections are kept when connecting. Disconnect all removes the connections in this scope. Bridge-managed points are kept.`,
+      { title: target ? 'Connect all users' : 'Connect all targets', confirmLabel: 'Connect all', alternativeLabel: 'Disconnect all', closeInHeader: true }
     );
     if (!action) return;
     const disconnect = action === 'alternative';
-    const operation = disconnect ? 'disconnect-all' : 'connect-all';
+    const operation = `${disconnect ? 'disconnect' : 'connect'}-${target ? 'column' : 'all'}`;
     if (production && selectedProductionId !== productionId) return;
     for (const node of container.querySelectorAll('button:not(:disabled)')) {
       node.disabled = true;
@@ -2519,7 +2572,7 @@ async function handleMatrixConnectAll(container, button) {
     const response = await productionRequest(production
       ? `/admin/productions/${productionId}/targets/${operation}`
       : `/admin/matrix/${operation}`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId }),
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(target ? { target } : { userId }),
     });
     const result = await response.json();
     if (production) {
@@ -2564,6 +2617,7 @@ function renderProductionTargetMatrix(payload) {
   const columnHeaders = columns.map((column, columnIndex) => `
     <th class="target-matrix__target-column target-matrix__column--${escapeHtml(column.targetType)}" data-matrix-column="${columnIndex}" scope="col" title="${escapeHtml(column.name)}">
       <span class="target-matrix__column-label">${escapeHtml(column.name)}</span>
+      ${matrixConnectButton(null, column)}
     </th>
   `).join('');
   const bodyRows = rowUsers.map((user) => {
@@ -2964,6 +3018,7 @@ function renderTargetMatrix(users, conferences, feeds) {
   const columnHeaders = columns.map((column, columnIndex) => `
     <th class="target-matrix__target-column target-matrix__column--${escapeHtml(column.targetType)}" data-matrix-column="${columnIndex}" scope="col" title="${escapeHtml(column.name)}">
       <span class="target-matrix__column-label">${escapeHtml(column.name)}</span>
+      ${matrixConnectButton(null, column)}
     </th>
   `).join('');
   const bodyRows = rowUsers.map((user) => {

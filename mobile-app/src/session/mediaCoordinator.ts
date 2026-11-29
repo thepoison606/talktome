@@ -35,6 +35,7 @@ import {
 } from './operatorAudio';
 import { HOLD_HINT, useSessionStore } from './state';
 import { IDLE_MEDIA_CONNECTION } from './connectionHealth';
+import type { SignalingClient } from '../signaling/client';
 import type { SessionController } from './sessionController';
 
 /** Operator media lifecycle: MediaEngine, consumers, audio prep, devices, and preferences. */
@@ -77,6 +78,7 @@ export class MediaCoordinator {
       targets,
     });
 
+    const startingMedia = !this.c.media;
     if (!this.c.media) {
       this.c.media = new MediaEngine(signaling);
       this.c.media.onConnectionChange = () => this.publishMediaSnapshot();
@@ -90,14 +92,6 @@ export class MediaCoordinator {
       await this.prepareAudioForMedia();
       await this.selectSavedAudioRoute();
       await this.c.media.start();
-      try {
-        await this.c.media.warmTalkProducer();
-      } catch (error) {
-        useSessionStore.setState({
-          statusMessage: `Microphone not ready: ${error instanceof Error ? error.message : String(error)}`,
-        });
-      }
-      this.publishCaptureDebug();
     } else {
       this.c.media.setAudioPreferences(useSessionStore.getState().audioPreferences);
       this.c.media.setConferenceListen(useSessionStore.getState().conferenceListen);
@@ -105,9 +99,9 @@ export class MediaCoordinator {
       this.syncFeedDucking();
     }
 
-    await this.c.media.setStoppedFeedKeys(useSessionStore.getState().stoppedFeedKeys, this.consumerContext());
-    const producers = await signaling.requestActiveProducers();
-    await this.syncHeardAudio(producers);
+    const media = this.c.media;
+    const productionId = production?.id ?? null;
+    if (!startingMedia) await this.syncInitialAudio(media, signaling, productionId);
 
     useSessionStore.setState({
       status: 'ready',
@@ -119,11 +113,40 @@ export class MediaCoordinator {
       statusMessage: HOLD_HINT,
     });
     this.c.talk.refreshReplyTarget();
+    if (startingMedia) {
+      void this.warmMicrophone(media);
+      void this.syncInitialAudio(media, signaling, productionId).catch(() => {
+        if (this.c.media === media && useSessionStore.getState().productionId === productionId) {
+          useSessionStore.setState({ audioNotice: 'Could not open current audio streams.' });
+        }
+      });
+    }
     await this.c.background.syncAudioSession(AppState.currentState);
     await this.c.background.syncForegroundService();
     await this.c.persistCurrentProfile();
     this.c.background.syncPresence();
     await this.c.remotePanel.operatorReady();
+  }
+
+  private async warmMicrophone(media: MediaEngine): Promise<void> {
+    try {
+      await media.warmTalkProducer();
+      if (this.c.media === media) this.publishCaptureDebug();
+    } catch (error) {
+      if (this.c.media === media) {
+        useSessionStore.setState({
+          audioNotice: `Microphone not ready: ${error instanceof Error ? error.message : String(error)}`,
+        });
+      }
+    }
+  }
+
+  private async syncInitialAudio(media: MediaEngine, signaling: SignalingClient, productionId: number | null): Promise<void> {
+    await media.setStoppedFeedKeys(useSessionStore.getState().stoppedFeedKeys, this.consumerContext());
+    const producers = await signaling.requestActiveProducers();
+    if (this.c.media === media && this.c.signaling === signaling && useSessionStore.getState().productionId === productionId) {
+      await this.syncHeardAudio(producers);
+    }
   }
 
   async rebuildMediaAfterReconnect(): Promise<void> {
@@ -148,7 +171,7 @@ export class MediaCoordinator {
     this.c.media.setOperatorAudio(useSessionStore.getState().operatorAudio);
     await this.prepareAudioForMedia();
     await this.c.media.start();
-    await this.c.media.warmTalkProducer();
+    void this.warmMicrophone(this.c.media);
     await this.c.media.setStoppedFeedKeys(useSessionStore.getState().stoppedFeedKeys, this.consumerContext());
     await this.refreshTargets();
     await this.c.background.syncAudioSession(AppState.currentState);

@@ -18,10 +18,12 @@ def run(*args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--app', type=Path, required=True)
-    parser.add_argument('--entitlements', type=Path, required=True)
+    parser.add_argument('--app', type=Path, required=True, action='append')
+    parser.add_argument('--entitlements', type=Path, required=True, action='append')
     parser.add_argument('--output-dmg', type=Path, required=True)
     args = parser.parse_args()
+    if len(args.app) != len(args.entitlements):
+        parser.error('Provide one --entitlements file per --app in matching order')
     required = ['MACOS_CERTIFICATE_P12', 'MACOS_CERTIFICATE_PASSWORD',
                 'APPLE_SIGNING_IDENTITY', 'APP_STORE_CONNECT_PRIVATE_KEY',
                 'APP_STORE_CONNECT_KEY_ID', 'APP_STORE_CONNECT_ISSUER_ID']
@@ -50,11 +52,14 @@ def main():
             run('security', 'set-key-partition-list', '-S', 'apple-tool:,apple:,codesign:', '-s', '-k', password, keychain)
             run('xcrun', 'notarytool', 'store-credentials', 'talktome-ci-notary', '--keychain', keychain,
                 '--key', api_key, '--key-id', os.environ['APP_STORE_CONNECT_KEY_ID'], '--issuer', os.environ['APP_STORE_CONNECT_ISSUER_ID'])
+            app_arguments = []
+            for app, entitlements in zip(args.app, args.entitlements):
+                app_arguments.extend(['--app', str(app), '--entitlements', str(entitlements)])
             subprocess.run(['python3', str(Path(__file__).with_name('notarize-macos.py')),
-                            '--app', str(args.app), '--entitlements', str(args.entitlements),
+                            *app_arguments,
                             '--output-dmg', str(signed), '--profile', 'talktome-ci-notary',
                             '--keychain', str(keychain)], check=True)
-            # The earlier unsigned artifact survives any signing/notarization failure.
+            # Replace the destination only after signing and notarization succeed.
             args.output_dmg.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(signed, args.output_dmg)
         finally:
@@ -62,11 +67,10 @@ def main():
                 subprocess.run(['security', 'list-keychains', '-d', 'user', '-s', *previous], check=False, stdout=subprocess.DEVNULL)
                 subprocess.run(['security', 'delete-keychain', str(keychain)], check=False, stdout=subprocess.DEVNULL)
             # Keep Apple's diagnostic response even if notarization was rejected.
-            for suffix in ('.app-notarization.json', '.dmg-notarization.json'):
-                report = signed.with_suffix(suffix)
-                if report.exists():
-                    args.output_dmg.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(report, args.output_dmg.with_suffix(suffix))
+            for report in root.glob(f'{signed.stem}.*-notarization.json'):
+                args.output_dmg.parent.mkdir(parents=True, exist_ok=True)
+                suffix = report.name.removeprefix(signed.stem)
+                shutil.copyfile(report, args.output_dmg.with_suffix(suffix))
 
 
 if __name__ == '__main__':

@@ -26,6 +26,7 @@ const {
 const { normalizeRegisteredClientType, normalizeClientVersion, normalizeClientBuild, describeStatusClient, statusRemoteAddress } = require("./statusClient");
 const { getFreshClientDeviceStatus, recordClientDeviceStatus, normalizeClientDeviceStatus } = require('./clientDeviceStatus');
 const { resetPeerMediaTransportStatus, updatePeerMediaTransportStatus, describePeerMediaStatus } = require("./mediaStatus");
+const { describeFeedRtp, sampleFeedProducer } = require("./feedRtpStatus");
 const { buildGuestLoginUrl, buildLoginUrl, buildMediaNetworkQrTargets, normalizeConnectUrl, selectAdminQrUrl } = require("./qrConnectUrl");
 const { buildWebRtcListenInfos, normalizeWebRtcSharedPort, resolveClientIceConfig } = require("./webrtcConfig");
 const { normalizeWebAccess, resolveWebAccess, createWebServer, requestConnectOrigin } = require("./webAccess");
@@ -808,6 +809,7 @@ const browserSessions = createBrowserSessionStore({
 });
 const adminStatusStreams = new Set();
 let adminStatusBroadcastTimer = null;
+let mediaWorkerCpuPercent = null;
 let pendingAdminStatusReason = "status-changed";
 let pendingAdminStatusRefresh = { users: false, conferences: false, feeds: false };
 let containerRestartScheduled = false;
@@ -983,6 +985,42 @@ function writeAdminStatusEvent(stream, event, payload) {
     adminStatusStreams.delete(stream);
     clearInterval(stream.heartbeat);
     return false;
+  }
+}
+
+let previousMediaWorkerCpuSample = null;
+let mediaWorkerCpuSamplePending = false;
+
+function publishMediaWorkerCpu(percent) {
+  if (percent === mediaWorkerCpuPercent) return;
+  mediaWorkerCpuPercent = percent;
+  for (const stream of adminStatusStreams) {
+    writeAdminStatusEvent(stream, "media-worker-cpu", percent);
+  }
+}
+
+async function sampleMediaWorkerCpu() {
+  if (mediaWorkerCpuSamplePending) {
+    publishMediaWorkerCpu(null);
+    return;
+  }
+  mediaWorkerCpuSamplePending = true;
+  try {
+    const { ru_utime, ru_stime } = await worker.getResourceUsage();
+    const sample = { at: performance.now(), cpuMs: ru_utime + ru_stime };
+    const previous = previousMediaWorkerCpuSample;
+    previousMediaWorkerCpuSample = sample;
+    if (previous && sample.at > previous.at && sample.cpuMs >= previous.cpuMs) {
+      const percent = 100 * (sample.cpuMs - previous.cpuMs) / (sample.at - previous.at);
+      publishMediaWorkerCpu(Math.round(percent * 10) / 10);
+    } else {
+      publishMediaWorkerCpu(null);
+    }
+  } catch {
+    previousMediaWorkerCpuSample = null;
+    publishMediaWorkerCpu(null);
+  } finally {
+    mediaWorkerCpuSamplePending = false;
   }
 }
 
@@ -3630,10 +3668,17 @@ app.delete("/admin/productions/:productionId/users/:userId", requireProductionMa
   }
 });
 
-function updateMatrixTargets(req, res, productionId, disconnect = false) {
+function updateMatrixTargets(req, res, productionId, { disconnect = false, column = false } = {}) {
   try {
+    const target = req.body?.target ?? null;
+    if (column && target === null) {
+      return res.status(400).json({ error: 'A matrix column target is required' });
+    }
+    if (!column && Object.hasOwn(req.body ?? {}, 'target')) {
+      return res.status(400).json({ error: 'Use the matrix column endpoint to update a target column' });
+    }
     const update = disconnect ? disconnectProductionMatrixTargets : connectProductionMatrixTargets;
-    const result = update(productionId, req.body?.userId ?? null);
+    const result = update(productionId, column ? null : req.body?.userId ?? null, target);
     for (const userId of result.userIds) notifyTargetChange(userId);
     for (const conferenceId of result.conferenceIds) notifyConferenceMembersChanged(conferenceId);
     if (result.conferenceIds.length) broadcastRuntimeUserStates(disconnect ? 'matrix-targets-disconnected' : 'matrix-targets-connected');
@@ -3643,12 +3688,16 @@ function updateMatrixTargets(req, res, productionId, disconnect = false) {
   }
 }
 
-app.post('/admin/matrix/connect-all', requireAdmin, (req, res) => {
+function updateSingleProductionMatrixTargets(req, res, options) {
   try {
-    updateMatrixTargets(req, res, getSingleProductionMembershipScope());
+    updateMatrixTargets(req, res, getSingleProductionMembershipScope(), options);
   } catch (err) {
     res.status(err.statusCode || 400).json({ error: err.message });
   }
+}
+
+app.post('/admin/matrix/connect-all', requireAdmin, (req, res) => {
+  updateSingleProductionMatrixTargets(req, res);
 });
 
 app.post('/admin/productions/:productionId/targets/connect-all', requireProductionManager, (req, res) => {
@@ -3656,15 +3705,27 @@ app.post('/admin/productions/:productionId/targets/connect-all', requireProducti
 });
 
 app.post('/admin/matrix/disconnect-all', requireAdmin, (req, res) => {
-  try {
-    updateMatrixTargets(req, res, getSingleProductionMembershipScope(), true);
-  } catch (err) {
-    res.status(err.statusCode || 400).json({ error: err.message });
-  }
+  updateSingleProductionMatrixTargets(req, res, { disconnect: true });
 });
 
 app.post('/admin/productions/:productionId/targets/disconnect-all', requireProductionManager, (req, res) => {
-  updateMatrixTargets(req, res, req.productionId, true);
+  updateMatrixTargets(req, res, req.productionId, { disconnect: true });
+});
+
+app.post('/admin/matrix/connect-column', requireAdmin, (req, res) => {
+  updateSingleProductionMatrixTargets(req, res, { column: true });
+});
+
+app.post('/admin/matrix/disconnect-column', requireAdmin, (req, res) => {
+  updateSingleProductionMatrixTargets(req, res, { column: true, disconnect: true });
+});
+
+app.post('/admin/productions/:productionId/targets/connect-column', requireProductionManager, (req, res) => {
+  updateMatrixTargets(req, res, req.productionId, { column: true });
+});
+
+app.post('/admin/productions/:productionId/targets/disconnect-column', requireProductionManager, (req, res) => {
+  updateMatrixTargets(req, res, req.productionId, { column: true, disconnect: true });
 });
 
 app.put('/admin/productions/:productionId/users/:userId/targets/color', requireProductionManager, (req, res) => {
@@ -4221,6 +4282,7 @@ function buildAdminStatusSnapshot() {
       name: feed.name,
       online,
       connectionType: online ? (isBridge ? "bridge" : "browser") : null,
+      ...describeFeedRtp(peer, now),
       configuredAsBridge: Boolean(feed.bridge_enabled),
       bridgePortStatus: buildBridgePortStatus(feed, "feed", now),
       bridgeName: bridge?.name || (isBridge ? peer.bridgeId : null),
@@ -4312,10 +4374,30 @@ function buildAdminStatusSnapshot() {
   };
 }
 
-app.get("/admin/status", requireAdmin, (req, res) => {
+app.get("/admin/status", requireAdmin, async (req, res) => {
+  await sampleBridgeFeedRtp();
   res.setHeader("Cache-Control", "no-store");
-  res.json(buildAdminStatusSnapshot());
+  res.json({ ...buildAdminStatusSnapshot(), mediaWorkerCpuPercent });
 });
+
+let pendingFeedRtpSample = null;
+function sampleBridgeFeedRtp() {
+  if (pendingFeedRtpSample) return pendingFeedRtpSample;
+  const now = Date.now();
+  const producers = [...bridgeControlSessions.values()]
+    .filter(session => session.kind === "feed")
+    .flatMap(session => [...session.peer.producers.values()]);
+  pendingFeedRtpSample = Promise.all(producers.map(producer => sampleFeedProducer(producer, now)))
+    .then(changes => {
+      if (changes.some(Boolean)) scheduleAdminStatusBroadcast("feed-rtp-updated");
+    })
+    .finally(() => { pendingFeedRtpSample = null; });
+  return pendingFeedRtpSample;
+}
+
+setInterval(() => {
+  if (adminStatusStreams.size) void sampleBridgeFeedRtp();
+}, 3000).unref();
 
 async function forceStopUserTransmission(userId) {
   const found = findUserPeerByUserId(userId);
@@ -4413,6 +4495,7 @@ app.get("/admin/status/events", requireAdmin, (req, res) => {
     reason: "initial",
     snapshot: buildAdminStatusSnapshot(),
   });
+  writeAdminStatusEvent(stream, "media-worker-cpu", mediaWorkerCpuPercent);
 
   stream.heartbeat = setInterval(() => {
     const session = getAdminSessionByToken(stream.token)?.session;
@@ -5879,7 +5962,9 @@ app.post(
       peer.plainSendTransport = transport;
       transport.observer.on("close", () => {
         if (peer.plainSendTransport === transport) peer.plainSendTransport = null;
+        if (peer.kind === "feed") scheduleAdminStatusBroadcast("feed-rtp-transport-closed");
       });
+      if (peer.kind === "feed") scheduleAdminStatusBroadcast("feed-rtp-transport-created");
       res.json({
         id: transport.id,
         ip: mediaAddress,
@@ -5936,7 +6021,9 @@ app.post('/api/v1/bridge/sessions/:sessionId/video-send-transport',
       transport.appData.ssrc = (0x56494400 + Number(session.feedId)) >>> 0 || 1;
       transport.observer.on('close', () => {
         if (req.bridgePeer.plainVideoSendTransport === transport) req.bridgePeer.plainVideoSendTransport = null;
+        scheduleAdminStatusBroadcast("feed-rtp-transport-closed");
       });
+      scheduleAdminStatusBroadcast("feed-rtp-transport-created");
       res.json({ id: transport.id, ip, port: transport.tuple.localPort,
         payloadType: 102, ssrc: transport.appData.ssrc, cname: `talktome-bridge-feed-${session.feedId}` });
     } catch (error) {
@@ -5976,11 +6063,17 @@ app.post('/api/v1/bridge/sessions/:sessionId/video-producer',
       producer.observer.on('close', () => {
         peer.producers.delete(producer.id);
         emitFeedVideoClosed(producer, session.id);
+        scheduleAdminStatusBroadcast("feed-video-closed");
       });
       producer.observer.on('resume', () => {
+        producer.__startedAt = Date.now();
+        scheduleAdminStatusBroadcast("feed-video-resumed");
         announceProducerToRecipients({ producerId: producer.id, appData: producer.appData, speakerSocketId: session.id });
       });
-      producer.observer.on('pause', () => emitFeedVideoClosed(producer, session.id));
+      producer.observer.on('pause', () => {
+        emitFeedVideoClosed(producer, session.id);
+        scheduleAdminStatusBroadcast("feed-video-paused");
+      });
       res.json({ id: producer.id });
     } catch (error) {
       producer?.close();
@@ -8052,6 +8145,8 @@ const mediaReadyPromise = (async () => {
     ],
   });
   console.log("[INIT] Router created");
+  void sampleMediaWorkerCpu();
+  setInterval(sampleMediaWorkerCpu, 5000).unref();
 })();
 
 function getUserList() {
