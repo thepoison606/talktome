@@ -2583,9 +2583,6 @@ var mediasoupClient = (() => {
             throw new TypeError("missing encoding.rtx.ssrc");
           }
         }
-        if (!encoding.dtx || typeof encoding.dtx !== "boolean") {
-          encoding.dtx = false;
-        }
         if (encoding.scalabilityMode && typeof encoding.scalabilityMode !== "string") {
           throw new TypeError("invalid encoding.scalabilityMode");
         }
@@ -4638,9 +4635,6 @@ var mediasoupClient = (() => {
                 };
                 if (encoding.active === false) {
                   normalizedEncoding.active = false;
-                }
-                if (typeof encoding.dtx === "boolean") {
-                  normalizedEncoding.dtx = encoding.dtx;
                 }
                 if (typeof encoding.scalabilityMode === "string") {
                   normalizedEncoding.scalabilityMode = encoding.scalabilityMode;
@@ -6751,7 +6745,7 @@ var mediasoupClient = (() => {
               uri: ext.uri,
               preferredId: ext.value
             };
-            headerExtensionMap.set(headerExtension.preferredId, headerExtension);
+            headerExtensionMap.set(`${kind}:${headerExtension.preferredId}`, headerExtension);
           }
         }
         const rtpCapabilities = {
@@ -6975,6 +6969,8 @@ var mediasoupClient = (() => {
       exports.addNackSupportForOpus = addNackSupportForOpus;
       exports.getMsidStreamIdAndTrackId = getMsidStreamIdAndTrackId;
       exports.applyForcedRtpExtensions = applyForcedRtpExtensions;
+      var Logger_1 = require_Logger();
+      var logger = new Logger_1.Logger("ortc/utils");
       function addNackSupportForOpus(rtpCapabilities) {
         for (const codec of rtpCapabilities.codecs ?? []) {
           if ((codec.mimeType.toLowerCase() === "audio/opus" || codec.mimeType.toLowerCase() === "audio/multiopus") && !codec.rtcpFeedback?.some((fb) => fb.type === "nack" && !fb.parameter)) {
@@ -7013,7 +7009,17 @@ var mediasoupClient = (() => {
           }
           return extenCap;
         });
-        transceiver.setHeaderExtensionsToNegotiate(extensionsToNegotiate);
+        try {
+          transceiver.setHeaderExtensionsToNegotiate(extensionsToNegotiate);
+        } catch (error) {
+          logger.error("applyForcedRtpExtensions() | transceiver.setHeaderExtensionsToNegotiate() failed", {
+            transceiver,
+            forcedRtpExtensions,
+            extensionsToNegotiate,
+            error
+          });
+          return false;
+        }
         return true;
       }
     }
@@ -7265,13 +7271,14 @@ var mediasoupClient = (() => {
               encoding.scalabilityMode = `L1T${maxTemporalLayers}`;
             });
           }
-          const mediaSectionIdx = this._remoteSdp.getNextMediaSectionIdx();
-          const transceiver = this._pc.addTransceiver(track, {
-            direction: "sendonly",
-            streams: [this._sendStream],
-            sendEncodings: encodings
-          });
+          let transceiver;
           try {
+            transceiver = this._pc.addTransceiver(track, {
+              direction: "sendonly",
+              streams: [this._sendStream],
+              sendEncodings: encodings
+            });
+            const mediaSectionIdx = this._remoteSdp.getNextMediaSectionIdx();
             if (this._forcedRtpExtensions) {
               ortcUtils.applyForcedRtpExtensions(transceiver, this._forcedRtpExtensions);
             }
@@ -7347,7 +7354,7 @@ var mediasoupClient = (() => {
                 } catch (error2) {
                 }
               }
-              transceiver.stop();
+              transceiver?.stop();
             } catch (error3) {
             }
             throw error;
@@ -8063,13 +8070,14 @@ var mediasoupClient = (() => {
               encoding.rid = `r${idx}`;
             });
           }
-          const mediaSectionIdx = this._remoteSdp.getNextMediaSectionIdx();
-          const transceiver = this._pc.addTransceiver(track, {
-            direction: "sendonly",
-            streams: [this._sendStream],
-            sendEncodings: encodings
-          });
+          let transceiver;
           try {
+            transceiver = this._pc.addTransceiver(track, {
+              direction: "sendonly",
+              streams: [this._sendStream],
+              sendEncodings: encodings
+            });
+            const mediaSectionIdx = this._remoteSdp.getNextMediaSectionIdx();
             if (this._forcedRtpExtensions) {
               ortcUtils.applyForcedRtpExtensions(transceiver, this._forcedRtpExtensions);
             }
@@ -8174,7 +8182,7 @@ var mediasoupClient = (() => {
                 } catch (error2) {
                 }
               }
-              transceiver.stop();
+              transceiver?.stop();
             } catch (error3) {
             }
             throw error;
@@ -8860,10 +8868,12 @@ var mediasoupClient = (() => {
           this.emit("@close");
           super.close();
         }
-        // eslint-disable-next-line @typescript-eslint/no-unused-vars
         async updateIceServers(iceServers) {
           this.assertNotClosed();
-          throw new errors_1.UnsupportedError("not supported");
+          logger.debug("updateIceServers()");
+          const configuration = this._pc.getConfiguration();
+          configuration.iceServers = iceServers;
+          this._pc.setConfiguration(configuration);
         }
         async restartIce(iceParameters) {
           this.assertNotClosed();
@@ -8907,12 +8917,13 @@ var mediasoupClient = (() => {
               encoding.rid = `r${idx}`;
             });
           }
-          const transceiver = this._pc.addTransceiver(track, {
-            direction: "sendonly",
-            streams: [this._sendStream],
-            sendEncodings: encodings
-          });
+          let transceiver;
           try {
+            transceiver = this._pc.addTransceiver(track, {
+              direction: "sendonly",
+              streams: [this._sendStream],
+              sendEncodings: encodings
+            });
             if (this._forcedRtpExtensions) {
               ortcUtils.applyForcedRtpExtensions(transceiver, this._forcedRtpExtensions);
             }
@@ -8994,7 +9005,7 @@ var mediasoupClient = (() => {
                 } catch (error2) {
                 }
               }
-              transceiver.stop();
+              transceiver?.stop();
             } catch (error3) {
             }
             throw error;
@@ -9710,13 +9721,14 @@ var mediasoupClient = (() => {
               encoding.scalabilityMode = `L1T${maxTemporalLayers}`;
             });
           }
-          const mediaSectionIdx = this._remoteSdp.getNextMediaSectionIdx();
-          const transceiver = this._pc.addTransceiver(track, {
-            direction: "sendonly",
-            streams: [this._sendStream],
-            sendEncodings: encodings
-          });
+          let transceiver;
           try {
+            transceiver = this._pc.addTransceiver(track, {
+              direction: "sendonly",
+              streams: [this._sendStream],
+              sendEncodings: encodings
+            });
+            const mediaSectionIdx = this._remoteSdp.getNextMediaSectionIdx();
             if (this._forcedRtpExtensions) {
               ortcUtils.applyForcedRtpExtensions(transceiver, this._forcedRtpExtensions);
             }
@@ -9792,7 +9804,7 @@ var mediasoupClient = (() => {
                 } catch (error2) {
                 }
               }
-              transceiver.stop();
+              transceiver?.stop();
             } catch (error3) {
             }
             throw error;
@@ -10511,13 +10523,14 @@ var mediasoupClient = (() => {
               encoding.rid = `r${idx}`;
             });
           }
-          const mediaSectionIdx = this._remoteSdp.getNextMediaSectionIdx();
-          const transceiver = this._pc.addTransceiver(track, {
-            direction: "sendonly",
-            streams: [this._sendStream],
-            sendEncodings: encodings
-          });
+          let transceiver;
           try {
+            transceiver = this._pc.addTransceiver(track, {
+              direction: "sendonly",
+              streams: [this._sendStream],
+              sendEncodings: encodings
+            });
+            const mediaSectionIdx = this._remoteSdp.getNextMediaSectionIdx();
             if (this._forcedRtpExtensions) {
               ortcUtils.applyForcedRtpExtensions(transceiver, this._forcedRtpExtensions);
             }
@@ -10629,7 +10642,7 @@ var mediasoupClient = (() => {
                 } catch (error2) {
                 }
               }
-              transceiver.stop();
+              transceiver?.stop();
             } catch (error3) {
             }
             throw error;
@@ -13361,7 +13374,7 @@ var mediasoupClient = (() => {
       var debug_1 = __importDefault(require_browser());
       exports.debug = debug_1.default;
       exports.types = __importStar(require_types());
-      exports.version = "3.24.5";
+      exports.version = "3.26.0";
       var Device_1 = require_Device();
       Object.defineProperty(exports, "Device", { enumerable: true, get: function() {
         return Device_1.Device;
