@@ -28,10 +28,10 @@ From a clean checkout on an Apple Silicon Mac:
 # Check tools, local Developer ID identity and notarization access only:
 npm run release:macos -- --check
 
-# Build both apps, sign/notarize them, and keep the DMGs locally:
+# Build and notarize both apps, then save the combined DMG locally:
 npm run release:macos
 
-# At the exact release tag, upload both verified DMGs to its existing draft:
+# At the exact release tag, upload the verified combined DMG to its existing draft:
 npm run release:macos -- --upload v1.5.23
 ```
 
@@ -46,17 +46,15 @@ Build inputs come from a clean Git archive of the selected checkout's HEAD,
 without local configs, ignored files or credentials. Dependencies are installed
 in the temporary source directory. Rust and source-built LGPL FFmpeg caches
 stay under `~/Library/Caches/Talktome/macos-release`.
-DMGs, notarization reports and a validation manifest with the commit and SHA-256
-hashes are retained under
+The combined `talktome_bridge_server_macos_arm64_<version>.dmg`, notarization
+reports and a validation manifest with the commit and SHA-256 hash are retained under
 `~/Library/Application Support/Talktome/builds/macos/`.
 The first build can take longer while dependencies and FFmpeg are compiled.
 
 Upload requires a matching local/GitHub version tag and an existing draft.
-It replaces only the Server/Bridge DMGs after both pass verification; it never
-publishes the release or edits its text. GitHub macOS build checks still run,
-but unsigned CI DMGs are retained only as workflow artifacts so they cannot
-overwrite the locally signed release downloads. Windows and other release
-artifacts continue through their existing workflows.
+The upload updates the combined DMG in the draft after verification. GitHub
+retains unsigned macOS DMGs as workflow artifacts. The corresponding Windows
+installer is named `talktome_bridge_server_windows_x64_<version>_setup.exe`.
 
 ### Signing an existing app bundle
 

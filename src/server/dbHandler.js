@@ -1091,15 +1091,15 @@ function addProductionTarget(productionId, userId, targetType, targetId) {
   add();
 }
 
-function connectProductionMatrixTargets(productionId, userId = null) {
-  return updateProductionMatrixTargets(productionId, userId, false);
+function connectProductionMatrixTargets(productionId, userId = null, target = null) {
+  return updateProductionMatrixTargets(productionId, userId, target, false);
 }
 
-function disconnectProductionMatrixTargets(productionId, userId = null) {
-  return updateProductionMatrixTargets(productionId, userId, true);
+function disconnectProductionMatrixTargets(productionId, userId = null, target = null) {
+  return updateProductionMatrixTargets(productionId, userId, target, true);
 }
 
-function updateProductionMatrixTargets(productionId, userId, disconnect) {
+function updateProductionMatrixTargets(productionId, userId, selectedTarget, disconnect) {
   const pid = Number(productionId);
   if (!Number.isSafeInteger(pid) || !getProductionById(pid)) throw new Error('Production not found');
   const update = db.transaction(() => {
@@ -1114,6 +1114,12 @@ function updateProductionMatrixTargets(productionId, userId, disconnect) {
       ...getProductionConferences(pid).map(conference => ({ targetType: 'conference', targetId: conference.id })),
       ...getProductionFeeds(pid).map(feed => ({ targetType: 'feed', targetId: feed.id })),
     ];
+    const targets = selectedTarget === null ? columns : columns.filter((column) => (
+      column.targetType === selectedTarget.targetType && column.targetId === Number(selectedTarget.targetId)
+    ));
+    if (selectedTarget !== null && targets.length === 0) {
+      throw new Error('Target is not available in this production');
+    }
     const userIds = new Set();
     const conferenceIds = new Set();
     let connections = 0;
@@ -1121,7 +1127,7 @@ function updateProductionMatrixTargets(productionId, userId, disconnect) {
       const existing = new Map(getProductionTargets(user.id, pid).map(target => [
         `${target.targetType}:${target.targetId}`, target,
       ]));
-      for (const target of columns) {
+      for (const target of targets) {
         if (target.targetType === 'user' && target.targetId === user.id) continue;
         const current = existing.get(`${target.targetType}:${target.targetId}`);
         if (current?.bridgeManaged) continue;

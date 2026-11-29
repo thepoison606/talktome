@@ -6,10 +6,6 @@ env:
 on:
   workflow_dispatch:
     inputs:
-      release_version:
-        description: 'Version to build and upload to a draft (for example 1.5.10); empty uses Git version'
-        required: false
-        type: string
       source_ref:
         description: 'Optional source tag or commit to build with this workflow revision'
         required: false
@@ -17,8 +13,6 @@ on:
   push:
     branches:
       - "main"
-    tags:
-      - "v*"
     paths:
       - ".github/workflows/bridge-client-release.yml"
       - "bridge-client/**"
@@ -29,7 +23,6 @@ on:
       - "public/targetPicker.css"
       - "vendor/tray-icon/**"
       - "scripts/resolve-build-version.js"
-      - "scripts/upload-release-asset.sh"
       - "scripts/notarize-macos.py"
       - "scripts/ci-notarize-macos.py"
 
@@ -38,7 +31,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   version:
@@ -59,8 +52,6 @@ jobs:
       - name: Resolve version from Git tags
         id: build-version
         shell: bash
-        env:
-          TALKTOME_BUILD_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.release_version || '' }}
         run: node scripts/resolve-build-version.js --github-output "$GITHUB_OUTPUT"
 
   build:
@@ -83,12 +74,6 @@ jobs:
             ffmpeg_sidecar: ffmpeg-aarch64-apple-darwin
             artifact_name: talktome_bridge_macos_arm64
             artifact_glob: bridge-client/src-tauri/target/release/bundle/dmg/*.dmg
-          - name: Windows x64
-            os: windows-latest
-            ffmpeg_source: windows-lgpl
-            ffmpeg_sidecar: ffmpeg-x86_64-pc-windows-msvc.exe
-            artifact_name: talktome_bridge_windows_x64
-            artifact_glob: bridge-client/src-tauri/target/release/bundle/nsis/*.exe
 
     steps:
       - name: Checkout
@@ -129,24 +114,6 @@ jobs:
           path: bridge-client/.ffmpeg-sidecars/${{ matrix.ffmpeg_sidecar }}
           key: ffmpeg-${{ runner.os }}-${{ hashFiles('bridge-client/scripts/build-ffmpeg-lgpl-*.sh') }}
 
-      - name: Setup MSYS2
-        if: matrix.ffmpeg_source == 'windows-lgpl' && steps.ffmpeg-sidecar.outputs.cache-hit != 'true'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: true
-          install: >-
-            base-devel
-            diffutils
-            tar
-            gzip
-            xz
-            curl
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-make
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-nasm
-
       - name: Build LGPL FFmpeg sidecar from source
         if: matrix.ffmpeg_source == 'macos-lgpl' && steps.ffmpeg-sidecar.outputs.cache-hit != 'true'
         working-directory: bridge-client
@@ -162,22 +129,6 @@ jobs:
           npm run prepare:omt -- --release --force
           npm exec tauri build -- --bundles dmg --config tauri.release-version.json
           scripts/hide-macos-dmg-app-extension.sh
-
-      - name: Build LGPL FFmpeg sidecar from source
-        if: matrix.ffmpeg_source == 'windows-lgpl' && steps.ffmpeg-sidecar.outputs.cache-hit != 'true'
-        shell: msys2 {0}
-        working-directory: bridge-client
-        run: scripts/build-ffmpeg-lgpl-mingw.sh --release
-
-      - name: Build Bridge with source-built FFmpeg
-        if: matrix.ffmpeg_source == 'windows-lgpl'
-        working-directory: bridge-client
-        env:
-          FFMPEG_SIDECAR_SOURCE: ${{ github.workspace }}/bridge-client/.ffmpeg-sidecars/ffmpeg-x86_64-pc-windows-msvc.exe
-        run: |
-          npm run prepare:ffmpeg -- --release --force
-          npm run prepare:omt -- --release --force
-          npm exec tauri build -- --bundles nsis --config tauri.release-version.json
 
       - name: Sign and notarize macOS Bridge
         if: matrix.ffmpeg_source == 'macos-lgpl' && vars.MACOS_SIGNING_ENABLED == 'true'
@@ -229,16 +180,6 @@ jobs:
             exit 1
           fi
 
-      - name: Verify Windows Bridge version
-        if: matrix.ffmpeg_source == 'windows-lgpl'
-        shell: pwsh
-        run: |
-          $binary = Get-Item "bridge-client/src-tauri/target/release/talktome-bridge-client.exe"
-          $actualVersion = $binary.VersionInfo.ProductVersion
-          if (-not $actualVersion.StartsWith($env:APP_VERSION)) {
-            throw "Expected Bridge version $env:APP_VERSION, found $actualVersion"
-          }
-
       - name: Prepare Bridge artifact
         shell: bash
         run: |
@@ -251,11 +192,7 @@ jobs:
           fi
 
           source_file="${matches[0]}"
-          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
-            target_name="${{ matrix.artifact_name }}_${SAFE_VERSION}_setup.exe"
-          else
-            target_name="${{ matrix.artifact_name }}_${SAFE_VERSION}.dmg"
-          fi
+          target_name="${{ matrix.artifact_name }}_${SAFE_VERSION}.dmg"
 
           target_path="bridge-client/release-artifacts/$target_name"
           cp "$source_file" "$target_path"
@@ -268,17 +205,3 @@ jobs:
           name: ${{ env.BRIDGE_INSTALLER_NAME }}
           if-no-files-found: error
           path: ${{ env.BRIDGE_INSTALLER_PATH }}
-
-      - name: Upload Bridge artifact to draft release
-        # Unsigned macOS artifacts stay in Actions; local signing supplies the release DMGs.
-        if: (matrix.ffmpeg_source == 'windows-lgpl' || vars.MACOS_SIGNING_ENABLED == 'true') && (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.release_version != ''))
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.version.outputs.version }}
-        run: >-
-          bash scripts/upload-release-asset.sh
-          "$RELEASE_TAG"
-          "$BRIDGE_INSTALLER_PATH"
-          "$RELEASE_TAG - macOS + Windows"

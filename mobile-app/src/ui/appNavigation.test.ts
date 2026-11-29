@@ -11,7 +11,7 @@ vi.mock('react', async original => ({ ...await original<typeof import('react')>(
 }));
 vi.mock('react-native', () => ({
   Platform: { get OS() { return fixture.os; }, isPad: false },
-  ActivityIndicator: 'ActivityIndicator', SafeAreaView: 'SafeAreaView', View: 'View',
+  ActivityIndicator: 'ActivityIndicator', SafeAreaView: 'SafeAreaView', Text: 'Text', View: 'View',
   StyleSheet: { create: (styles: object) => styles, absoluteFill: {} }, useColorScheme: () => 'dark',
   BackHandler: { addEventListener: (_event: string, callback: () => boolean) => {
     fixture.back = callback; return { remove() {} };
@@ -65,7 +65,7 @@ describe('profile navigation', () => {
     fixture.os = 'ios';
     fixture.state.identity = { kind: 'user', id: 1 };
     fixture.state.operatorReady = true;
-    const screen = elements(AppContent()).find(element => element.type === 'NativeScreen' && element.props.screenId === 'operator')!;
+    const screen = elements(AppContent()).find(element => element.type === 'NativeScreen' && element.props.screenId === 'root')!;
     const before = useKeyboardFocus.getState().request;
     (screen.props.onAppear as () => void)();
     expect(useKeyboardFocus.getState().request).toBe(before + 1);
@@ -73,6 +73,24 @@ describe('profile navigation', () => {
     // even though signaling and the session's ready state never changed.
     (screen.props.onAppear as () => void)();
     expect(useKeyboardFocus.getState().request).toBe(before + 2);
+  });
+
+  it('keeps one native iOS root from profile connection through loading and operator readiness', () => {
+    fixture.os = 'ios';
+    fixture.state.status = 'connecting';
+    const root = () => elements(AppContent()).find(element => element.type === 'NativeScreen')!;
+    const firstRoot = root();
+    expect(screens(firstRoot).map(element => element.props.screen)).toEqual(['profiles']);
+    fixture.state.identity = { kind: 'user', id: 1 };
+    const loading = root();
+    expect(loading.key).toBe(firstRoot.key);
+    expect(loading.props.screenId).toBe(firstRoot.props.screenId);
+    expect(screens(loading).map(element => element.props.screen)).toEqual(['loading']);
+    fixture.state.operatorReady = true;
+    const operator = root();
+    expect(operator.key).toBe(firstRoot.key);
+    expect(operator.props.screenId).toBe(firstRoot.props.screenId);
+    expect(screens(operator).map(element => element.props.screen)).toEqual(['operator']);
   });
 
   it('keeps saved profiles visible during startup connection on iOS', () => {
