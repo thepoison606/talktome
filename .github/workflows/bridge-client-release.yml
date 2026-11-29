@@ -6,10 +6,6 @@ env:
 on:
   workflow_dispatch:
     inputs:
-      release_version:
-        description: 'Version to build and upload to a draft (for example 1.5.10); empty uses Git version'
-        required: false
-        type: string
       source_ref:
         description: 'Optional source tag or commit to build with this workflow revision'
         required: false
@@ -17,8 +13,6 @@ on:
   push:
     branches:
       - "main"
-    tags:
-      - "v*"
     paths:
       - ".github/workflows/bridge-client-release.yml"
       - "bridge-client/**"
@@ -29,7 +23,6 @@ on:
       - "public/targetPicker.css"
       - "vendor/tray-icon/**"
       - "scripts/resolve-build-version.js"
-      - "scripts/upload-release-asset.sh"
       - "scripts/notarize-macos.py"
       - "scripts/ci-notarize-macos.py"
 
@@ -38,7 +31,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   version:
@@ -59,8 +52,6 @@ jobs:
       - name: Resolve version from Git tags
         id: build-version
         shell: bash
-        env:
-          TALKTOME_BUILD_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.release_version || '' }}
         run: node scripts/resolve-build-version.js --github-output "$GITHUB_OUTPUT"
 
   build:
@@ -214,17 +205,3 @@ jobs:
           name: ${{ env.BRIDGE_INSTALLER_NAME }}
           if-no-files-found: error
           path: ${{ env.BRIDGE_INSTALLER_PATH }}
-
-      - name: Upload Bridge artifact to draft release
-        # Unsigned macOS artifacts stay in Actions; local signing supplies the release DMGs.
-        if: vars.MACOS_SIGNING_ENABLED == 'true' && (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.release_version != ''))
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.version.outputs.version }}
-        run: >-
-          bash scripts/upload-release-asset.sh
-          "$RELEASE_TAG"
-          "$BRIDGE_INSTALLER_PATH"
-          "$RELEASE_TAG - macOS + Windows"

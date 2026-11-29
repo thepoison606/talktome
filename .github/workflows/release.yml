@@ -6,10 +6,6 @@ env:
 on:
   workflow_dispatch:
     inputs:
-      windows_only:
-        description: 'Build and test the Windows installer without publishing release assets'
-        type: boolean
-        default: false
       release_version:
         description: 'Version to build and upload to a draft (for example 1.5.10); empty uses Git version'
         required: false
@@ -97,7 +93,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.windows_only && '[{"name":"Windows x64","os":"windows-latest","build_script":"build:win64","server_build_script":"build:release:windows","executable_name":"talktome_win64.exe","artifact_prefix":"talktome_windows_x64","artifact_glob":"release-artifacts/talktome-setup.exe"}]' || '[{"name":"Windows x64","os":"windows-latest","build_script":"build:win64","server_build_script":"build:release:windows","executable_name":"talktome_win64.exe","artifact_prefix":"talktome_windows_x64","artifact_glob":"release-artifacts/talktome-setup.exe"},{"name":"macOS arm64","os":"macos-15","build_script":"build:mac_arm64","server_build_script":"build:release:macos","executable_name":"talktome_arm64","artifact_prefix":"talktome_server_macos_arm64","artifact_glob":"server-app/src-tauri/target/release/bundle/dmg/*.dmg"}]') }}
+        include:
+          - name: Windows x64
+            os: windows-latest
+            build_script: build:win64
+            server_build_script: build:release:windows
+            executable_name: talktome_win64.exe
+            artifact_prefix: talktome_bridge_server_windows_x64
+            artifact_path: release-artifacts/talktome-setup.exe
+          - name: macOS arm64
+            os: macos-15
+            build_script: build:mac_arm64
+            server_build_script: build:release:macos-app
+            executable_name: talktome_arm64
+            artifact_prefix: talktome_bridge_server_macos_arm64
+            artifact_path: release-artifacts/bridge_server.dmg
 
     steps:
       - name: Checkout
@@ -168,12 +178,34 @@ jobs:
           echo "TRAY_EXECUTABLE=${GITHUB_WORKSPACE}/server-app/src-tauri/target/release/bundle/macos/Talktome Server.app/Contents/MacOS/talktome-server-app"
           >> "$GITHUB_ENV"
 
-      - name: Install Windows Bridge build dependencies
-        if: matrix.os == 'windows-latest'
+      - name: Install Bridge build dependencies
         working-directory: bridge-client
         run: |
           npm ci
           node ../scripts/resolve-build-version.js --tauri-config tauri.release-version.json
+
+      - name: Restore macOS LGPL FFmpeg sidecar
+        if: matrix.os == 'macos-15'
+        id: macos-ffmpeg
+        uses: actions/cache@v4
+        with:
+          path: bridge-client/.ffmpeg-sidecars/ffmpeg-aarch64-apple-darwin
+          key: ffmpeg-${{ runner.os }}-${{ hashFiles('bridge-client/scripts/build-ffmpeg-lgpl-*.sh') }}
+
+      - name: Build macOS LGPL FFmpeg sidecar from source
+        if: matrix.os == 'macos-15' && steps.macos-ffmpeg.outputs.cache-hit != 'true'
+        working-directory: bridge-client
+        run: scripts/build-ffmpeg-lgpl-macos.sh --release
+
+      - name: Build macOS Bridge app
+        if: matrix.os == 'macos-15'
+        working-directory: bridge-client
+        env:
+          FFMPEG_SIDECAR_SOURCE: ${{ github.workspace }}/bridge-client/.ffmpeg-sidecars/ffmpeg-aarch64-apple-darwin
+        run: |
+          npm run prepare:ffmpeg -- --release --force
+          npm run prepare:omt -- --release --force
+          npm exec tauri build -- --bundles app --no-sign --config tauri.release-version.json
 
       - name: Restore Windows LGPL FFmpeg sidecar
         if: matrix.os == 'windows-latest'
@@ -244,7 +276,15 @@ jobs:
           --timeout-seconds 120
           ${{ matrix.os == 'windows-latest' && '--windows-shared-data' || '' }}
 
-      - name: Sign and notarize macOS Server
+      - name: Package combined macOS installer
+        if: matrix.os == 'macos-15' && vars.MACOS_SIGNING_ENABLED != 'true'
+        run: |
+          mkdir -p release-artifacts
+          scripts/create-macos-dmg.sh server-app/src-tauri/target/release/bundle/macos \
+            "Talktome Server" release-artifacts/bridge_server.dmg server-app/src-tauri/icons/icon.icns \
+            "bridge-client/src-tauri/target/release/bundle/macos/Talktome Bridge.app"
+
+      - name: Sign and notarize combined macOS installer
         if: matrix.os == 'macos-15' && vars.MACOS_SIGNING_ENABLED == 'true'
         env:
           APPLE_SIGNING_IDENTITY: ${{ vars.MACOS_SIGNING_IDENTITY }}
@@ -257,20 +297,40 @@ jobs:
           python3 scripts/ci-notarize-macos.py
           --app "server-app/src-tauri/target/release/bundle/macos/Talktome Server.app"
           --entitlements server-app/src-tauri/Entitlements.plist
-          --output-dmg "server-app/src-tauri/target/release/bundle/dmg/Talktome Server_aarch64.dmg"
+          --app "bridge-client/src-tauri/target/release/bundle/macos/Talktome Bridge.app"
+          --entitlements bridge-client/src-tauri/Entitlements.plist
+          --output-dmg release-artifacts/bridge_server.dmg
 
-      - name: Prepare server app artifact
+      - name: Verify both macOS apps in the installer
+        if: matrix.os == 'macos-15'
         shell: bash
         run: |
-          mkdir -p release-artifacts
-          shopt -s nullglob
-          matches=( ${{ matrix.artifact_glob }} )
-          if [[ ${#matches[@]} -ne 1 ]]; then
-            printf 'Expected exactly one artifact for %s, found %s\n' "${{ matrix.artifact_glob }}" "${#matches[@]}" >&2
+          mount_point="$(mktemp -d)"
+          cleanup() {
+            hdiutil detach "$mount_point" >/dev/null 2>&1 || true
+            rmdir "$mount_point"
+          }
+          trap cleanup EXIT
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_point" release-artifacts/bridge_server.dmg >/dev/null
+          test "$(readlink "$mount_point/Applications")" = /Applications
+          for app in "Talktome Server" "Talktome Bridge"; do
+            plist="$mount_point/$app.app/Contents/Info.plist"
+            version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+            if [[ "$version" != "$APP_VERSION" ]]; then
+              printf 'Expected %s version %s, found %s\n' "$app" "$APP_VERSION" "$version" >&2
+              exit 1
+            fi
+          done
+
+      - name: Prepare combined installer artifact
+        shell: bash
+        run: |
+          source_file="${{ matrix.artifact_path }}"
+          if [[ ! -f "$source_file" ]]; then
+            printf 'Missing installer at %s\n' "$source_file" >&2
             exit 1
           fi
 
-          source_file="${matches[0]}"
           if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
             target_name="${{ matrix.artifact_prefix }}_${SAFE_VERSION}_setup.exe"
           else
@@ -286,11 +346,12 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: ${{ env.INSTALLER_NAME }}
+          if-no-files-found: error
           path: ${{ env.INSTALLER_PATH }}
 
       - name: Upload installer to draft release
-        # Unsigned macOS artifacts stay in Actions; local signing supplies the release DMGs.
-        if: ${{ !inputs.windows_only && (matrix.os == 'windows-latest' || vars.MACOS_SIGNING_ENABLED == 'true') && (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.release_version != '')) }}
+        # Unsigned macOS artifacts stay in Actions; local signing supplies the release DMG.
+        if: (matrix.os == 'windows-latest' || vars.MACOS_SIGNING_ENABLED == 'true') && (startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.release_version != ''))
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -304,7 +365,6 @@ jobs:
 
   docker-smoke:
     name: Verify Docker image startup
-    if: ${{ !inputs.windows_only }}
     needs: version
     runs-on: ubuntu-latest
     env:

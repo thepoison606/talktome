@@ -809,6 +809,7 @@ const browserSessions = createBrowserSessionStore({
 });
 const adminStatusStreams = new Set();
 let adminStatusBroadcastTimer = null;
+let mediaWorkerCpuPercent = null;
 let pendingAdminStatusReason = "status-changed";
 let pendingAdminStatusRefresh = { users: false, conferences: false, feeds: false };
 let containerRestartScheduled = false;
@@ -984,6 +985,42 @@ function writeAdminStatusEvent(stream, event, payload) {
     adminStatusStreams.delete(stream);
     clearInterval(stream.heartbeat);
     return false;
+  }
+}
+
+let previousMediaWorkerCpuSample = null;
+let mediaWorkerCpuSamplePending = false;
+
+function publishMediaWorkerCpu(percent) {
+  if (percent === mediaWorkerCpuPercent) return;
+  mediaWorkerCpuPercent = percent;
+  for (const stream of adminStatusStreams) {
+    writeAdminStatusEvent(stream, "media-worker-cpu", percent);
+  }
+}
+
+async function sampleMediaWorkerCpu() {
+  if (mediaWorkerCpuSamplePending) {
+    publishMediaWorkerCpu(null);
+    return;
+  }
+  mediaWorkerCpuSamplePending = true;
+  try {
+    const { ru_utime, ru_stime } = await worker.getResourceUsage();
+    const sample = { at: performance.now(), cpuMs: ru_utime + ru_stime };
+    const previous = previousMediaWorkerCpuSample;
+    previousMediaWorkerCpuSample = sample;
+    if (previous && sample.at > previous.at && sample.cpuMs >= previous.cpuMs) {
+      const percent = 100 * (sample.cpuMs - previous.cpuMs) / (sample.at - previous.at);
+      publishMediaWorkerCpu(Math.round(percent * 10) / 10);
+    } else {
+      publishMediaWorkerCpu(null);
+    }
+  } catch {
+    previousMediaWorkerCpuSample = null;
+    publishMediaWorkerCpu(null);
+  } finally {
+    mediaWorkerCpuSamplePending = false;
   }
 }
 
@@ -3631,10 +3668,17 @@ app.delete("/admin/productions/:productionId/users/:userId", requireProductionMa
   }
 });
 
-function updateMatrixTargets(req, res, productionId, disconnect = false) {
+function updateMatrixTargets(req, res, productionId, { disconnect = false, column = false } = {}) {
   try {
+    const target = req.body?.target ?? null;
+    if (column && target === null) {
+      return res.status(400).json({ error: 'A matrix column target is required' });
+    }
+    if (!column && Object.hasOwn(req.body ?? {}, 'target')) {
+      return res.status(400).json({ error: 'Use the matrix column endpoint to update a target column' });
+    }
     const update = disconnect ? disconnectProductionMatrixTargets : connectProductionMatrixTargets;
-    const result = update(productionId, req.body?.userId ?? null);
+    const result = update(productionId, column ? null : req.body?.userId ?? null, target);
     for (const userId of result.userIds) notifyTargetChange(userId);
     for (const conferenceId of result.conferenceIds) notifyConferenceMembersChanged(conferenceId);
     if (result.conferenceIds.length) broadcastRuntimeUserStates(disconnect ? 'matrix-targets-disconnected' : 'matrix-targets-connected');
@@ -3644,12 +3688,16 @@ function updateMatrixTargets(req, res, productionId, disconnect = false) {
   }
 }
 
-app.post('/admin/matrix/connect-all', requireAdmin, (req, res) => {
+function updateSingleProductionMatrixTargets(req, res, options) {
   try {
-    updateMatrixTargets(req, res, getSingleProductionMembershipScope());
+    updateMatrixTargets(req, res, getSingleProductionMembershipScope(), options);
   } catch (err) {
     res.status(err.statusCode || 400).json({ error: err.message });
   }
+}
+
+app.post('/admin/matrix/connect-all', requireAdmin, (req, res) => {
+  updateSingleProductionMatrixTargets(req, res);
 });
 
 app.post('/admin/productions/:productionId/targets/connect-all', requireProductionManager, (req, res) => {
@@ -3657,15 +3705,27 @@ app.post('/admin/productions/:productionId/targets/connect-all', requireProducti
 });
 
 app.post('/admin/matrix/disconnect-all', requireAdmin, (req, res) => {
-  try {
-    updateMatrixTargets(req, res, getSingleProductionMembershipScope(), true);
-  } catch (err) {
-    res.status(err.statusCode || 400).json({ error: err.message });
-  }
+  updateSingleProductionMatrixTargets(req, res, { disconnect: true });
 });
 
 app.post('/admin/productions/:productionId/targets/disconnect-all', requireProductionManager, (req, res) => {
-  updateMatrixTargets(req, res, req.productionId, true);
+  updateMatrixTargets(req, res, req.productionId, { disconnect: true });
+});
+
+app.post('/admin/matrix/connect-column', requireAdmin, (req, res) => {
+  updateSingleProductionMatrixTargets(req, res, { column: true });
+});
+
+app.post('/admin/matrix/disconnect-column', requireAdmin, (req, res) => {
+  updateSingleProductionMatrixTargets(req, res, { column: true, disconnect: true });
+});
+
+app.post('/admin/productions/:productionId/targets/connect-column', requireProductionManager, (req, res) => {
+  updateMatrixTargets(req, res, req.productionId, { column: true });
+});
+
+app.post('/admin/productions/:productionId/targets/disconnect-column', requireProductionManager, (req, res) => {
+  updateMatrixTargets(req, res, req.productionId, { column: true, disconnect: true });
 });
 
 app.put('/admin/productions/:productionId/users/:userId/targets/color', requireProductionManager, (req, res) => {
@@ -4317,7 +4377,7 @@ function buildAdminStatusSnapshot() {
 app.get("/admin/status", requireAdmin, async (req, res) => {
   await sampleBridgeFeedRtp();
   res.setHeader("Cache-Control", "no-store");
-  res.json(buildAdminStatusSnapshot());
+  res.json({ ...buildAdminStatusSnapshot(), mediaWorkerCpuPercent });
 });
 
 let pendingFeedRtpSample = null;
@@ -4435,6 +4495,7 @@ app.get("/admin/status/events", requireAdmin, (req, res) => {
     reason: "initial",
     snapshot: buildAdminStatusSnapshot(),
   });
+  writeAdminStatusEvent(stream, "media-worker-cpu", mediaWorkerCpuPercent);
 
   stream.heartbeat = setInterval(() => {
     const session = getAdminSessionByToken(stream.token)?.session;
@@ -8084,6 +8145,8 @@ const mediaReadyPromise = (async () => {
     ],
   });
   console.log("[INIT] Router created");
+  void sampleMediaWorkerCpu();
+  setInterval(sampleMediaWorkerCpu, 5000).unref();
 })();
 
 function getUserList() {

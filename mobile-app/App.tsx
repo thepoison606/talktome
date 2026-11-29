@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { ActivityIndicator, BackHandler, Linking, Platform, SafeAreaView, StyleSheet, View, useColorScheme } from 'react-native';
+import { ActivityIndicator, BackHandler, Linking, Platform, SafeAreaView, StyleSheet, Text, View, useColorScheme } from 'react-native';
 import {
   ScreenStack,
   ScreenStackItem,
@@ -98,17 +98,16 @@ export function AppContent() {
   const sheetOpen = useSessionSheetOpen((state) => state.open) && screen === 'operator';
   const sheetDismissGestureEnabled = useSessionSheetOpen(state => state.dismissGestureEnabled);
   const sheetColor = settingsPalette(settingsScheme(scheme)).sheet;
-  let pages: Page[] = [screen];
-  if (loginOverProfiles) {
-    pages = ['profiles', 'login'];
-  } else if (sheetOpen && Platform.OS === 'ios') {
-    pages = ['operator', 'sheet'];
-  }
+  const rootScreen = loginOverProfiles ? 'profiles' : screen;
 
   useEffect(() => {
     if (screen !== 'operator') {
       closeSessionSheet();
     }
+  }, [screen]);
+
+  useEffect(() => {
+    if (Platform.OS === 'ios' && screen === 'operator') requestKeyboardFocus();
   }, [screen]);
 
   // Android back pops Add profile to Profiles, like back inside the session sheet.
@@ -136,47 +135,48 @@ export function AppContent() {
           </View>
         ) : (
           <ScreenStack style={styles.stack}>
-            {pages.map((page, index) => {
-              if (page === 'sheet') {
-                return (
-                  <ScreenStackItem
-                    key={page}
-                    screenId={page}
-                    headerConfig={HIDDEN_HEADER}
-                    {...sheetPresentation()}
-                    gestureEnabled={sheetDismissGestureEnabled}
-                    preventNativeDismiss={!sheetDismissGestureEnabled}
-                    fullScreenSwipeEnabled={false}
-                    onDismissed={closeSessionSheet}
-                    contentStyle={Platform.OS === 'ios' && Platform.isPad ? null : { backgroundColor: sheetColor }}
-                  >
-                    <SessionSheet onClose={closeSessionSheet} />
-                  </ScreenStackItem>
-                );
-              }
-              // Only pages pushed on another one slide and swipe back; other screens swap in place.
-              const pushed = index > 0;
-              return (
-                <ScreenStackItem
-                  key={page}
-                  screenId={page}
-                  headerConfig={HIDDEN_HEADER}
-                  stackAnimation={pushed ? 'default' : 'none'}
-                  gestureEnabled={pushed}
-                  fullScreenSwipeEnabled
-                  hideKeyboardOnSwipe
-                  onAppear={() => { if (page === 'operator') requestKeyboardFocus(); }}
-                  onDismissed={() => {
-                    if (page === 'login') {
-                      session.cancelAddProfile();
-                    }
-                  }}
-                  contentStyle={styles.page}
-                >
-                  <AppScreen screen={page} />
-                </ScreenStackItem>
-              );
-            })}
+            {/* Keep the native root mounted while connection state swaps its content. */}
+            <ScreenStackItem
+              key="root"
+              screenId="root"
+              headerConfig={HIDDEN_HEADER}
+              stackAnimation="none"
+              gestureEnabled={false}
+              onAppear={() => { if (screen === 'operator') requestKeyboardFocus(); }}
+              contentStyle={styles.page}
+            >
+              <AppScreen key={rootScreen} screen={rootScreen} />
+            </ScreenStackItem>
+            {loginOverProfiles ? (
+              <ScreenStackItem
+                key="login"
+                screenId="login"
+                headerConfig={HIDDEN_HEADER}
+                stackAnimation="default"
+                gestureEnabled
+                fullScreenSwipeEnabled
+                hideKeyboardOnSwipe
+                onDismissed={() => session.cancelAddProfile()}
+                contentStyle={styles.page}
+              >
+                <AppScreen screen="login" />
+              </ScreenStackItem>
+            ) : null}
+            {sheetOpen ? (
+              <ScreenStackItem
+                key="sheet"
+                screenId="sheet"
+                headerConfig={HIDDEN_HEADER}
+                {...sheetPresentation()}
+                gestureEnabled={sheetDismissGestureEnabled}
+                preventNativeDismiss={!sheetDismissGestureEnabled}
+                fullScreenSwipeEnabled={false}
+                onDismissed={closeSessionSheet}
+                contentStyle={Platform.OS === 'ios' && Platform.isPad ? null : { backgroundColor: sheetColor }}
+              >
+                <SessionSheet onClose={closeSessionSheet} />
+              </ScreenStackItem>
+            ) : null}
           </ScreenStack>
         )}
         {sheetOpen && Platform.OS === 'android' ? (
@@ -205,8 +205,6 @@ export function AppContent() {
 
 type Screen = 'loading' | 'operator' | 'production' | 'paused' | 'login' | 'profiles';
 
-type Page = Screen | 'sheet';
-
 /** iPhone: native page sheet (swipe down closes). iPad: transparent, so the sheet can close on a tap outside. */
 function sheetPresentation(): { stackPresentation: StackPresentationTypes; stackAnimation: StackAnimationTypes } {
   if (Platform.OS === 'ios') {
@@ -232,8 +230,18 @@ function AppScreen({ screen }: { screen: Screen }) {
     case 'profiles':
       return <ProfilePickerScreen />;
     default:
-      return <ActivityIndicator color={colors.accent} />;
+      return <LoadingScreen />;
   }
+}
+
+function LoadingScreen() {
+  const statusMessage = useSessionStore((state) => state.statusMessage);
+  return (
+    <View style={styles.loading} accessibilityLiveRegion="polite">
+      <ActivityIndicator color={colors.accent} />
+      <Text style={styles.loadingText}>{statusMessage || 'Loading…'}</Text>
+    </View>
+  );
 }
 
 /**
@@ -281,6 +289,16 @@ const styles = StyleSheet.create({
   },
   page: {
     backgroundColor: colors.bgBottom,
+  },
+  loading: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 12,
+  },
+  loadingText: {
+    color: colors.muted,
+    textAlign: 'center',
   },
   tallyFrame: {
     ...StyleSheet.absoluteFill,

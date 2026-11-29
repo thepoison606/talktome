@@ -82,7 +82,17 @@ test('bulk connections are scoped, additive, idempotent, and transactional', t =
     sql.exec("CREATE TRIGGER reject_bulk_remove BEFORE DELETE ON production_user_targets WHEN OLD.target_type = 'feed' BEGIN SELECT RAISE(ABORT, 'test rollback'); END");
     assert.throws(() => d.disconnectProductionMatrixTargets(fresh, a), /test rollback/);
     assert.equal(d.getProductionTargets(a, fresh).length, 3);
+    sql.exec('DROP TRIGGER reject_bulk_remove');
 
+    const userColumn = { targetType: 'user', targetId: b };
+    assert.equal(d.connectProductionMatrixTargets(p, null, userColumn).connections, 2);
+    assert.equal(d.getProductionTargets(b, p).length, 0);
+    assert.equal(d.connectProductionMatrixTargets(p, null, { targetType: 'conference', targetId: c }).connections, 2);
+    assert(d.getProductionTargets(b, p).some(target => target.targetId === c && target.targetType === 'conference' && target.canTalk));
+    assert.equal(d.disconnectProductionMatrixTargets(p, null, userColumn).connections, 2);
+    assert(d.getProductionTargets(a, p).some(target => target.targetType === 'conference' && target.bridgeManaged));
+    assert(d.getProductionTargets(b, p).some(target => target.targetType === 'conference'));
+    assert.throws(() => d.connectProductionMatrixTargets(p, null, { targetType: 'feed', targetId: outsideFeed }), /not available/);
   `], { cwd: root, env: { ...process.env, TALKTOME_DATA_DIR: dir }, stdio: 'pipe' });
 });
 
@@ -107,6 +117,7 @@ test('both bulk icons require confirmation before sending any request', async ()
     await f.context.handleMatrixConnectAll(f.container, { dataset: { matrixConnect: id, userName: 'Alice' } });
     assert.equal(f.confirmations.length, 1);
     assert.equal(f.requests.length, 0);
+    assert.equal(f.confirmations[0].options.closeInHeader, true);
     assert.match(f.confirmations[0].message, /Conferences will be set to talk and listen/);
     assert.match(f.context.matrixConnectButton(id === 'all' ? null : { id: 12, name: 'Alice' }), /title="Connect all/);
   }
@@ -126,7 +137,7 @@ test('dialog defaults to Connect all on submit and keeps Disconnect all as a sep
   let focused;
   const node = id => {
     if (!nodes.has(id)) nodes.set(id, {
-      classList: { add() {}, remove() {}, toggle() {} },
+      classList: { add() {}, remove() {}, toggle(name, value) { this[name] = value; } },
       parentElement: { classList: { toggle() {} } },
       setAttribute() {}, reset() {}, focus() { focused = id; },
       addEventListener(event, callback) { this[event] = callback; },
@@ -138,16 +149,42 @@ test('dialog defaults to Connect all on submit and keeps Disconnect all as a sep
     window: { requestAnimationFrame(callback) { callback(); }, setTimeout() {} },
   });
   vm.runInContext(source.slice(source.indexOf('const adminActionDialog ='), source.indexOf('function syncExpandedAdminBarOffset(')), context);
-  const options = { confirmLabel: 'Connect all', alternativeLabel: 'Disconnect all' };
+  const options = { confirmLabel: 'Connect all', alternativeLabel: 'Disconnect all', closeInHeader: true };
   const connected = context.openAdminActionDialog(options);
   assert.equal(focused, 'admin-action-dialog-confirm');
+  assert.equal(node('admin-action-dialog-close').classList['is-hidden'], false);
+  assert.equal(node('admin-action-dialog-cancel').classList['is-hidden'], true);
   node('admin-action-dialog-form').submit({ preventDefault() {} });
   assert.equal(await connected, true);
   const disconnected = context.openAdminActionDialog(options);
   node('admin-action-dialog-alternative').click();
   assert.equal(await disconnected, 'alternative');
+  const dismissed = context.openAdminActionDialog(options);
+  node('admin-action-dialog-close').click();
+  assert.equal(await dismissed, null);
+  const regular = context.openAdminActionDialog();
+  assert.equal(node('admin-action-dialog-close').classList['is-hidden'], true);
+  assert.equal(node('admin-action-dialog-cancel').classList['is-hidden'], false);
+  node('admin-action-dialog-cancel').click();
+  assert.equal(await regular, null);
   const html = fs.readFileSync(path.join(root, 'public/admin.html'), 'utf8');
+  assert.match(html, /<button type="button" id="admin-action-dialog-close"[^>]*aria-label="Close">&times;<\/button>/);
   assert.match(html, /type="button" id="admin-action-dialog-cancel"[^>]*>Cancel<\/button>\s*<button type="button" id="admin-action-dialog-alternative"[^>]*>Disconnect all<\/button>\s*<button type="submit" id="admin-action-dialog-confirm"/);
+});
+
+test('column controls confirm and send only the selected target', async () => {
+  const button = { dataset: { matrixConnect: 'target', targetType: 'feed', targetId: '12', targetName: 'Stage' } };
+  for (const [choice, operation] of [[null, null], [true, 'connect-column'], ['alternative', 'disconnect-column']]) {
+    const f = uiFixture(choice);
+    assert.match(f.context.matrixConnectButton(null, { id: 12, targetType: 'feed', name: 'Stage' }),
+      /data-matrix-connect="target" data-target-type="feed" data-target-id="12"/);
+    await f.context.handleMatrixConnectAll(f.container, button);
+    assert.match(f.confirmations[0].message, /Connect all users in this matrix to Stage/);
+    assert.equal(f.confirmations[0].options.closeInHeader, true);
+    assert.deepEqual(f.requests, operation ? [{
+      url: `/admin/matrix/${operation}`, body: { target: { targetType: 'feed', targetId: 12 } },
+    }] : []);
+  }
 });
 
 test('disconnect choice removes connections for the selected row or whole matrix', async () => {
@@ -189,6 +226,7 @@ test('HTTP bulk connections require admin access and respect production-manager 
     const member = Number(d.createUser('Member', 'matrix-test-only'));
     const primary = d.getPrimaryProduction().id;
     const own = d.createProduction('Managed'), other = d.createProduction('Other');
+    d.setProductionUser(primary, manager); d.setProductionUser(primary, member);
     d.setProductionUser(own, manager, { isAdmin: true }); d.setProductionUser(own, member);
     d.setProductionUser(other, member);
     d.updateUserPassword(d.getUserByName('admin').id, 'matrix-test-only');
@@ -239,6 +277,17 @@ test('HTTP bulk connections require admin access and respect production-manager 
   assert.equal(disconnected.status, 200);
   assert.equal((await disconnected.json()).connections, 1);
   assert.equal((await (await post(disconnectEndpoint, {}, manager)).json()).connections, 1);
+  const target = { targetType: 'user', targetId: ids.member };
+  const connectColumn = ownEndpoint.replace('connect-all', 'connect-column');
+  const disconnectColumn = ownEndpoint.replace('connect-all', 'disconnect-column');
+  assert.equal((await post(ownEndpoint, { target }, manager)).status, 400);
+  assert.equal((await post(connectColumn, {}, manager)).status, 400);
+  assert.equal((await post(connectColumn, { target: { ...target, targetId: 999999 } }, manager)).status, 400);
+  assert.equal((await post(connectColumn.replace(`/${ids.own}/`, `/${ids.other}/`), { target }, manager)).status, 403);
+  assert.equal((await (await post(connectColumn, { target }, manager)).json()).connections, 1);
+  assert.equal((await post(disconnectEndpoint, { target }, manager)).status, 400);
+  assert.equal((await post(disconnectColumn, {}, manager)).status, 400);
+  assert.equal((await (await post(disconnectColumn, { target }, manager)).json()).connections, 1);
   const admin = await login('admin');
   assert.equal((await post('/admin/matrix/connect-all', {}, admin)).status, 409);
   assert.equal((await post('/admin/matrix/disconnect-all', {}, admin)).status, 409);
@@ -246,4 +295,7 @@ test('HTTP bulk connections require admin access and respect production-manager 
   fs.writeFileSync(configPath, JSON.stringify(config));
   assert.equal((await post('/admin/matrix/connect-all', {}, admin)).status, 200);
   assert.equal((await post('/admin/matrix/disconnect-all', {}, admin)).status, 200);
+  assert.equal((await post('/admin/matrix/connect-all', { target }, admin)).status, 400);
+  assert.equal((await (await post('/admin/matrix/connect-column', { target }, admin)).json()).connections, 1);
+  assert.equal((await (await post('/admin/matrix/disconnect-column', { target }, admin)).json()).connections, 1);
 });

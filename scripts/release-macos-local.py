@@ -61,7 +61,7 @@ def require_draft(tag, env, expected_commit):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='Validate local tools/credentials without building or uploading')
-    parser.add_argument('--upload', metavar='TAG', help='Upload both verified DMGs to an existing matching draft release')
+    parser.add_argument('--upload', metavar='TAG', help='Upload the verified combined DMG to an existing matching draft release')
     parser.add_argument('--identity', default=os.environ.get('APPLE_SIGNING_IDENTITY', ''))
     parser.add_argument('--profile', default='talktome-notary')
     parser.add_argument('--output-dir', type=Path, help='New directory for artifacts; defaults to Library/Application Support/Talktome/builds/macos')
@@ -98,7 +98,7 @@ def main():
         print('Tools, local signing identity and Apple notarization credentials verified. No build/upload performed.')
         return
     if info['dirty']:
-        parser.error('Commit tracked changes before building so both artifacts have a reproducible source version.')
+        parser.error('Commit tracked changes before building so both apps have a reproducible source version.')
     environment.update(TALKTOME_BUILD_VERSION=info['appVersion'],
                        TALKTOME_BUILD_SAFE_VERSION=info['safeVersion'], GITHUB_SHA=head)
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
@@ -135,7 +135,7 @@ def main():
                              FFMPEG_BUILD_ROOT=str(cache/'ffmpeg-build'))
             run('bash', recipe, '--release', cwd=bridge, env=media_env)
 
-        artifacts = []
+        app_arguments = []
         for kind, folder, product in components:
             app_root = source/folder
             env = dict(environment, CARGO_TARGET_DIR=str(cache/f'cargo-{kind}'),
@@ -154,20 +154,19 @@ def main():
             with (app/'Contents/Info.plist').open('rb') as file:
                 if plistlib.load(file)['CFBundleShortVersionString'] != info['appVersion']:
                     raise RuntimeError(f'{product} bundle version does not match the source checkout')
-            dmg = output/f"talktome_{kind}_macos_arm64_{info['safeVersion']}.dmg"
-            run(sys.executable, source/'scripts/notarize-macos.py', '--app', app,
-                '--entitlements', app_root/'src-tauri/Entitlements.plist', '--output-dmg', dmg,
-                '--identity', args.identity, '--profile', args.profile, cwd=source, env=env)
-            artifacts.append(dmg)
+            app_arguments.extend(['--app', app, '--entitlements', app_root/'src-tauri/Entitlements.plist'])
+        dmg = output/f"talktome_bridge_server_macos_arm64_{info['safeVersion']}.dmg"
+        run(sys.executable, source/'scripts/notarize-macos.py', *app_arguments, '--output-dmg', dmg,
+            '--identity', args.identity, '--profile', args.profile, cwd=source, env=environment)
         manifest = dict(version=info['appVersion'], commit=head, identity=args.identity,
-                        artifacts=[dict(name=file.name, sha256=hashlib.sha256(file.read_bytes()).hexdigest()) for file in artifacts])
+                        artifacts=[dict(name=dmg.name, sha256=hashlib.sha256(dmg.read_bytes()).hexdigest())])
         (output/'validation.json').write_text(json.dumps(manifest, indent=2)+'\n')
     if args.upload:
         # Recheck immediately before mutating the draft; never publish it here.
         require_draft(args.upload, environment, head)
-        run('gh', 'release', 'upload', args.upload, *artifacts, '--repo', REPOSITORY,
+        run('gh', 'release', 'upload', args.upload, dmg, '--repo', REPOSITORY,
             '--clobber', env=environment)
-    print(f"Signed and notarized Server/Bridge DMGs: {output}")
+    print(f"Signed and notarized Bridge/Server DMG: {dmg}")
 
 
 if __name__ == '__main__':
