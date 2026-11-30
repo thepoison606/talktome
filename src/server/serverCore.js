@@ -12,6 +12,7 @@ const bcrypt = require("bcryptjs");
 const crypto = require("crypto");
 const os = require("os");
 const dgram = require("dgram");
+const { buildMdnsReply, MDNS_PORT } = require("./mdnsResponder");
 const selfsigned = require("selfsigned");
 const QRCode = require("qrcode");
 const { resolveServerAppVersion } = require("./appVersion");
@@ -7282,65 +7283,6 @@ function getStartupHosts() {
   return Array.from(new Set(getLocalIPv4Addresses()));
 }
 
-function encodeDnsName(name) {
-  const labels = name.split(".").filter(Boolean);
-  const parts = [];
-
-  for (const label of labels) {
-    const buf = Buffer.from(label, "utf8");
-    const len = Buffer.alloc(1);
-    len[0] = buf.length;
-    parts.push(len, buf);
-  }
-
-  parts.push(Buffer.from([0x00]));
-  return Buffer.concat(parts);
-}
-
-function decodeDnsName(buffer, offset, depth = 0) {
-  if (depth > 10 || offset >= buffer.length) {
-    return null;
-  }
-
-  const labels = [];
-  let idx = offset;
-
-  while (idx < buffer.length) {
-    const len = buffer[idx];
-
-    if (len === 0) {
-      idx += 1;
-      return { name: labels.join("."), nextOffset: idx };
-    }
-
-    if ((len & 0xc0) === 0xc0) {
-      if (idx + 1 >= buffer.length) {
-        return null;
-      }
-
-      const pointer = ((len & 0x3f) << 8) | buffer[idx + 1];
-      const result = decodeDnsName(buffer, pointer, depth + 1);
-      if (!result) {
-        return null;
-      }
-
-      const pointerLabels = result.name ? result.name.split(".") : [];
-      const combined = labels.concat(pointerLabels.filter(Boolean));
-      return { name: combined.join("."), nextOffset: idx + 2 };
-    }
-
-    const end = idx + 1 + len;
-    if (end > buffer.length) {
-      return null;
-    }
-
-    labels.push(buffer.toString("utf8", idx + 1, end));
-    idx = end;
-  }
-
-  return null;
-}
-
 function startMdnsResponder(hostname) {
   const mediaRoute = resolveTransportAnnouncedAddress();
   const addresses = selectMdnsAddresses(mediaRoute, getLocalIPv4Addresses());
@@ -7358,9 +7300,7 @@ function createMdnsResponder(hostname, multicastInterface) {
     resolveTransportAnnouncedAddress(), getLocalIPv4Addresses()
   );
   const socket = dgram.createSocket({ type: "udp4", reuseAddr: true });
-  const CLASS_IN = 0x0001;
-  const TYPE_A = 0x0001;
-  const TYPE_ANY = 0x00ff;
+  let lastMulticast;
 
   socket.on("error", (err) => {
     console.warn(`[mDNS] ${err.message}`);
@@ -7372,118 +7312,29 @@ function createMdnsResponder(hostname, multicastInterface) {
   });
 
   socket.on("message", (message, rinfo) => {
-    if (message.length < 12) {
-      return;
-    }
+    const sentAt = performance.now();
+    const reply = buildMdnsReply(message, rinfo.port, questionName, getAdvertisedAddresses, sentAt, lastMulticast);
+    if (!reply) return;
 
-    const flags = message.readUInt16BE(2);
-    const isQuery = (flags & 0x8000) === 0;
-    if (!isQuery) {
-      return;
-    }
-
-    const qdCount = message.readUInt16BE(4);
-    if (!qdCount) {
-      return;
-    }
-
-    let offset = 12;
-    for (let i = 0; i < qdCount; i += 1) {
-      const decoded = decodeDnsName(message, offset);
-      if (!decoded) {
-        return;
+    const targetPort = reply.unicast ? rinfo.port : MDNS_PORT;
+    const targetAddress = reply.unicast ? rinfo.address : "224.0.0.251";
+    socket.send(reply.packet, targetPort, targetAddress, (err) => {
+      if (err) {
+        console.warn(`[mDNS] Failed to send response: ${err.message}`);
+      } else if (!reply.unicast) {
+        lastMulticast = { addressSet: reply.addressSet, sentAt };
       }
-
-      const { name, nextOffset } = decoded;
-      offset = nextOffset;
-
-      if (offset + 4 > message.length) {
-        return;
-      }
-
-      const type = message.readUInt16BE(offset);
-      offset += 2;
-      const qclass = message.readUInt16BE(offset);
-      offset += 2;
-
-      const normalizedName = name.toLowerCase().replace(/\.$/, "");
-      if (normalizedName !== questionName) {
-        continue;
-      }
-
-      if (type !== TYPE_A && type !== TYPE_ANY) {
-        continue;
-      }
-
-      const addresses = getAdvertisedAddresses();
-      if (!addresses.length) {
-        return;
-      }
-
-      const wantsUnicast = (qclass & 0x8000) !== 0;
-      const nameBuf = encodeDnsName(questionName);
-
-      const header = Buffer.alloc(12);
-      header.writeUInt16BE(0x0000, 0); // ID must be 0 for mDNS
-      header.writeUInt16BE(0x8400, 2); // standard response, authoritative
-      header.writeUInt16BE(1, 4); // one question echoed back
-      header.writeUInt16BE(addresses.length, 6); // number of answers
-      header.writeUInt16BE(0, 8); // no NS records
-      header.writeUInt16BE(0, 10); // no additional records
-
-      const question = Buffer.alloc(nameBuf.length + 4);
-      nameBuf.copy(question);
-      question.writeUInt16BE(type, nameBuf.length);
-      question.writeUInt16BE(qclass & 0x7fff, nameBuf.length + 2);
-
-      const answers = [];
-      for (const address of addresses) {
-        const octets = address.split(".").map((part) => Number(part));
-        if (octets.length !== 4 || octets.some((num) => Number.isNaN(num))) {
-          continue;
-        }
-
-        const data = Buffer.from(octets);
-        const answer = Buffer.alloc(nameBuf.length + 10 + data.length);
-        nameBuf.copy(answer);
-        let idx = nameBuf.length;
-        answer.writeUInt16BE(TYPE_A, idx);
-        idx += 2;
-        answer.writeUInt16BE(CLASS_IN | 0x8000, idx); // cache flush bit + IN
-        idx += 2;
-        answer.writeUInt32BE(120, idx); // TTL 120 seconds
-        idx += 4;
-        answer.writeUInt16BE(data.length, idx);
-        idx += 2;
-        data.copy(answer, idx);
-        answers.push(answer);
-      }
-
-      if (!answers.length) {
-        return;
-      }
-
-      const response = Buffer.concat([header, question, ...answers]);
-      const targetPort = wantsUnicast ? rinfo.port : 5353;
-      const targetAddress = wantsUnicast ? rinfo.address : "224.0.0.251";
-
-      socket.send(response, targetPort, targetAddress, (err) => {
-        if (err) {
-          console.warn(`[mDNS] Failed to send response: ${err.message}`);
-        }
-      });
-
-      break;
-    }
+    });
   });
 
-  socket.bind({ address: "0.0.0.0", port: 5353, exclusive: false }, () => {
+  socket.bind({ address: "0.0.0.0", port: MDNS_PORT, exclusive: false }, () => {
     try {
       socket.addMembership("224.0.0.251", multicastInterface);
       if (multicastInterface) socket.setMulticastInterface(multicastInterface);
     } catch (err) {
       console.warn(`[mDNS] Unable to join multicast group: ${err.message}`);
     }
+    socket.setTTL(255);
     socket.setMulticastTTL(255);
     socket.setMulticastLoopback(true);
     console.log(`[mDNS] Advertising ${questionName} on ${getAdvertisedAddresses().join(", ")}`);
