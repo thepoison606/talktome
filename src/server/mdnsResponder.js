@@ -4,6 +4,8 @@ const MDNS_PORT = 5353;
 const RECORD_TTL = 120;
 const CLASS_IN = 0x0001;
 const TYPE_A = 0x0001;
+const TYPE_AAAA = 0x001c;
+const TYPE_NSEC = 0x002f;
 const TYPE_ANY = 0x00ff;
 const UNICAST_BIT = 0x8000;
 
@@ -76,7 +78,8 @@ function buildMdnsReply(message, sourcePort, hostname, getAddresses, now, lastMu
 
   const questionCount = message.readUInt16BE(4);
   let offset = 12;
-  let matched = false;
+  let wantsA = false;
+  let wantsAAAA = false;
   let multicastRequested = false;
   for (let i = 0; i < questionCount; i += 1) {
     const question = decodeDnsName(message, offset);
@@ -87,12 +90,17 @@ function buildMdnsReply(message, sourcePort, hostname, getAddresses, now, lastMu
     const type = message.readUInt16BE(question.nextOffset);
     const qclass = message.readUInt16BE(question.nextOffset + 2);
     offset = question.nextOffset + 4;
-    if (question.name.toLowerCase() === hostname && (type === TYPE_A || type === TYPE_ANY)) {
-      matched = true;
-      multicastRequested ||= (qclass & UNICAST_BIT) === 0;
+    if (question.name.toLowerCase() !== hostname) continue;
+    if (type === TYPE_A || type === TYPE_ANY) {
+      wantsA = true;
+    } else if (type === TYPE_AAAA) {
+      wantsAAAA = true;
+    } else {
+      continue;
     }
+    multicastRequested ||= (qclass & UNICAST_BIT) === 0;
   }
-  if (!matched) {
+  if (!wantsA && !wantsAAAA) {
     return null;
   }
 
@@ -111,7 +119,7 @@ function buildMdnsReply(message, sourcePort, hostname, getAddresses, now, lastMu
   const unicast = legacy || (!multicastRequested && (probe || recentlyMulticast));
   const header = Buffer.alloc(12);
   header.writeUInt16BE(0x8400, 2); // Standard authoritative response
-  header.writeUInt16BE(addresses.length, 6);
+  header.writeUInt16BE((wantsA ? addresses.length : 0) + (wantsAAAA ? 1 : 0), 6);
 
   const parts = [header];
   if (legacy) {
@@ -121,17 +129,40 @@ function buildMdnsReply(message, sourcePort, hostname, getAddresses, now, lastMu
   }
 
   const answerName = encodeDnsName(hostname);
-  for (const address of addresses) {
-    const record = Buffer.alloc(14);
-    record.writeUInt16BE(TYPE_A, 0);
-    record.writeUInt16BE(legacy ? CLASS_IN : (CLASS_IN | UNICAST_BIT), 2);
-    record.writeUInt32BE(legacy ? 10 : RECORD_TTL, 4);
-    record.writeUInt16BE(4, 8);
-    Buffer.from(address.split(".").map(Number)).copy(record, 10);
-    parts.push(answerName, record);
+  const recordClass = legacy ? CLASS_IN : (CLASS_IN | UNICAST_BIT);
+  const ttl = legacy ? 10 : RECORD_TTL;
+  if (wantsA) {
+    for (const address of addresses) {
+      const record = Buffer.alloc(14);
+      record.writeUInt16BE(TYPE_A, 0);
+      record.writeUInt16BE(recordClass, 2);
+      record.writeUInt32BE(ttl, 4);
+      record.writeUInt16BE(4, 8);
+      Buffer.from(address.split(".").map(Number)).copy(record, 10);
+      parts.push(answerName, record);
+    }
+  }
+  if (wantsAAAA) {
+    // RFC 6762 section 6.1: assert that this host has no IPv6 address so that
+    // resolvers which honour NSEC (Avahi, Apple) stop waiting for AAAA. The
+    // Windows resolver ignores NSEC and still times out (see README).
+    parts.push(answerName, buildNsecRecord(answerName, recordClass, ttl));
   }
 
-  return { packet: Buffer.concat(parts), unicast, addressSet };
+  // Only A answers refresh peer caches of the advertised addresses.
+  return { packet: Buffer.concat(parts), unicast, addressSet: wantsA ? addressSet : null };
+}
+
+function buildNsecRecord(name, recordClass, ttl) {
+  // Next Domain Name is the host itself; the type bitmap (window 0, one byte)
+  // lists only A (type 1 = bit 1 of the first byte).
+  const rdata = Buffer.concat([name, Buffer.from([0x00, 0x01, 0x40])]);
+  const record = Buffer.alloc(10);
+  record.writeUInt16BE(TYPE_NSEC, 0);
+  record.writeUInt16BE(recordClass, 2);
+  record.writeUInt32BE(ttl, 4);
+  record.writeUInt16BE(rdata.length, 8);
+  return Buffer.concat([record, rdata]);
 }
 
 module.exports = { buildMdnsReply, MDNS_PORT };

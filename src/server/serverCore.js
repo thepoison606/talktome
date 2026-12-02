@@ -59,6 +59,7 @@ const { stopPeerTransmission } = require("./transmissionControl");
 const { canUserAddRemoveTargets, canUserRearrangeTargets, validateCompleteTargetOrder } = require("./targetOrdering");
 const { resolveActiveProductionSelection } = require("./productionSelection");
 const { createTallyStateStore, normalizeTallyBus } = require("./tallyState");
+const { createTalkInputOrderGuard } = require("./talkInputOrder");
 const {
   arePeersInSameActiveProduction: arePeersInSameActiveProductionScope,
   canRouteTargetBetweenPeers,
@@ -6501,6 +6502,8 @@ app.post("/api/v1/client/logout", (req, res) => {
   return res.sendStatus(204);
 });
 
+const companionTalkInputOrder = createTalkInputOrderGuard();
+
 app.post("/api/v1/companion/users/:id/talk", requireCompanionApiKey, async (req, res) => {
   const userId = Number(req.params.id);
   if (!Number.isFinite(userId)) {
@@ -6516,6 +6519,10 @@ app.post("/api/v1/companion/users/:id/talk", requireCompanionApiKey, async (req,
   const normalized = normalizeTalkCommandInput(req.body || {});
   if (!normalized.ok) {
     return res.status(normalized.status).json({ error: normalized.error });
+  }
+  if (!companionTalkInputOrder.shouldDispatch(userId, normalized.value.action, normalized.value.payload.inputKey)) {
+    // The release for this key already arrived; starting talk now would stick.
+    return res.status(200).json({ status: "ignored", accepted: false, reason: "release-already-received" });
   }
 
   const waitMs = parseCompanionWaitMs(
@@ -6652,6 +6659,10 @@ app.post('/users/:id/talk', requireCompanionApiKey, (req, res) => {
   const normalized = normalizeTalkCommandInput(req.body || {});
   if (!normalized.ok) {
     return res.status(normalized.status).json({ error: normalized.error });
+  }
+  if (!companionTalkInputOrder.shouldDispatch(userId, normalized.value.action, normalized.value.payload.inputKey)) {
+    // The release for this key already arrived; starting talk now would stick.
+    return res.status(200).json({ status: "ignored", accepted: false, reason: "release-already-received" });
   }
 
   const dispatch = dispatchTalkCommandToUser(userId, normalized.value.payload);
@@ -7321,7 +7332,7 @@ function createMdnsResponder(hostname, multicastInterface) {
     socket.send(reply.packet, targetPort, targetAddress, (err) => {
       if (err) {
         console.warn(`[mDNS] Failed to send response: ${err.message}`);
-      } else if (!reply.unicast) {
+      } else if (!reply.unicast && reply.addressSet) {
         lastMulticast = { addressSet: reply.addressSet, sentAt };
       }
     });

@@ -392,6 +392,18 @@ the corresponding Bridge target.
 Companion module source is maintained separately:
 `https://github.com/bitfocus/companion-module-talktome-intercom.git`
 
+On Windows, enter the server's IP address (or `127.0.0.1` when Companion runs
+on the server machine) as the Companion host instead of the mDNS name. The
+Talktome mDNS responder only advertises IPv4 and answers IPv6 (AAAA) queries
+with an NSEC record, but the Windows resolver ignores NSEC and keeps waiting
+for an IPv6 answer whenever its cache expires. A lookup of `intercom.local` then
+takes about 2.7 seconds, and every Companion request that resolves the name
+anew (each key press or encoder step) is delayed by that much.
+
+A talk press that arrives after its own release (same `inputKey`, within 5
+seconds) is ignored with `status: "ignored"` and reason
+`release-already-received`, so a delayed press can no longer keep talk open.
+
 Auth:
 
 - API key via `x-api-key: <KEY>` or `Authorization: Bearer <KEY>`
