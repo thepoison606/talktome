@@ -38,7 +38,8 @@
     "pkg": "npm:@yao-pkg/pkg@^6.23.0"
   },
   "overrides": {
-    "qs": "6.16.1"
+    "qs": "6.16.1",
+    "ws@8": "8.23.0"
   },
   "pkg": {
     "assets": [
