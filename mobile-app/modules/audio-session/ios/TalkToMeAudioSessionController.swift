@@ -22,6 +22,10 @@ final class TalkToMeAudioSessionController {
   private var routeSelectionDeadline: TimeInterval = 0
   private var cuePlayer: AVAudioPlayer?
   var onRouteChange: (() -> Void)?
+  var onHeadsetMuteChange: ((Bool) -> Void)?
+  private var headsetMuteObserver: NSObjectProtocol?
+  private var headsetInputMuted: Bool?
+  private var inputMutedBeforeHeadsetControls = false
 
   init(notificationCenter: NotificationCenter = .default) {
     self.notificationCenter = notificationCenter
@@ -31,8 +35,52 @@ final class TalkToMeAudioSessionController {
   }
 
   deinit {
+    if let headsetMuteObserver {
+      notificationCenter.removeObserver(headsetMuteObserver)
+    }
     for observer in observers {
       notificationCenter.removeObserver(observer)
+    }
+  }
+
+  func syncHeadsetMute(enabled: Bool, muted: Bool) {
+    guard #available(iOS 17.0, *) else { return }
+    let audio = AVAudioApplication.shared
+    let session = AVAudioSession.sharedInstance()
+    let hasBluetoothHeadset = session.currentRoute.outputs.contains {
+      $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE || $0.portType == .bluetoothA2DP
+    }
+
+    guard enabled, session.category == .playAndRecord, hasBluetoothHeadset else {
+      guard let observer = headsetMuteObserver else { return }
+      notificationCenter.removeObserver(observer)
+      headsetMuteObserver = nil
+      headsetInputMuted = nil
+      try? audio.setInputMuted(inputMutedBeforeHeadsetControls)
+      return
+    }
+
+    if headsetMuteObserver == nil {
+      inputMutedBeforeHeadsetControls = audio.isInputMuted
+      headsetMuteObserver = notificationCenter.addObserver(
+        forName: AVAudioApplication.inputMuteStateChangeNotification, object: nil, queue: .main
+      ) { [weak self] notification in
+        guard let self, self.headsetMuteObserver != nil,
+              let muted = notification.userInfo?[AVAudioApplication.muteStateKey] as? Bool,
+              muted == audio.isInputMuted, muted != self.headsetInputMuted else { return }
+        self.headsetInputMuted = muted
+        self.onHeadsetMuteChange?(muted)
+      }
+    }
+    // Record our own updates before setting mute so their notifications don't
+    // become headset commands.
+    headsetInputMuted = muted
+    if audio.isInputMuted != muted {
+      do {
+        try audio.setInputMuted(muted)
+      } catch {
+        headsetInputMuted = audio.isInputMuted
+      }
     }
   }
 

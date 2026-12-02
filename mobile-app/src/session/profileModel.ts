@@ -26,6 +26,7 @@ export type ProfileBundle = {
   lockMultipleTargets?: boolean;
   /** Profile+production key → talk-target identity. Missing key means Reply. */
   mainButtonTargets?: Record<string, string>;
+  airPodsTargets?: Record<string, string>;
   /** Profile+production key → selected Watch targets; missing key means all. */
   watchTargetSelections?: WatchTargetSelections;
   /** Undefined means off. */

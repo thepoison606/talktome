@@ -36,6 +36,7 @@ export type SessionUiState = {
   targetAppearance: TargetAppearance;
   /** Empty string means Reply. A talk-target identity pins the bottom button. */
   mainButtonTargets: Record<string, string>;
+  airPodsTargets: Record<string, string>;
   watchTargetSelections: WatchTargetSelections;
   bigMainButton: boolean;
   replyTarget: TalkTarget | null;
@@ -137,6 +138,7 @@ export const initialState: SessionUiState = {
   tapToLock: true,
   targetAppearance: DEFAULT_TARGET_APPEARANCE,
   mainButtonTargets: {},
+  airPodsTargets: {},
   watchTargetSelections: {},
   bigMainButton: false,
   replyTarget: null,

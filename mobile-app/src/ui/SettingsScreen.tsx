@@ -52,6 +52,7 @@ type SettingsPage =
   | { kind: 'layout' }
   | { kind: 'keyboard' }
   | { kind: 'main-button' }
+  | { kind: 'airpods-target' }
   | { kind: 'arrange' }
   | { kind: 'add-targets' }
   | { kind: 'audio' }
@@ -132,6 +133,7 @@ export function SessionSheet({ onClose }: { onClose: () => void }) {
     onOpenLayout: () => push({ kind: 'layout' }),
     onOpenKeyboard: () => push({ kind: 'keyboard' }),
     onOpenMainButton: () => push({ kind: 'main-button' }),
+    onOpenAirPodsTarget: () => push({ kind: 'airpods-target' }),
     onOpenArrange: () => push({ kind: 'arrange' }),
     onOpenAddTargets: () => push({ kind: 'add-targets' }),
     onOpenAudio: () => push({ kind: 'audio' }),
@@ -298,6 +300,7 @@ function SettingsSheet({
   onOpenLayout,
   onOpenKeyboard,
   onOpenMainButton,
+  onOpenAirPodsTarget,
   onOpenArrange,
   onOpenAddTargets,
   onOpenAudio,
@@ -318,6 +321,7 @@ function SettingsSheet({
   onOpenLayout: () => void;
   onOpenKeyboard: () => void;
   onOpenMainButton: () => void;
+  onOpenAirPodsTarget: () => void;
   onOpenArrange: () => void;
   onOpenAddTargets: () => void;
   onOpenAudio: () => void;
@@ -360,6 +364,7 @@ function SettingsSheet({
             <LayoutSettingsPage onOpenMainButton={onOpenMainButton} onOpenArrange={onOpenArrange} onOpenKeyboard={onOpenKeyboard} />
           ) : null}
           {page.kind === 'main-button' ? <MainButtonSettingsPage /> : null}
+          {page.kind === 'airpods-target' ? <MainButtonSettingsPage airPods /> : null}
           {page.kind === 'keyboard' ? <KeyboardSettingsPage /> : null}
           {page.kind === 'add-targets' ? <AddTargetsPage /> : null}
           {page.kind === 'audio' ? <AudioSettingsPage onDimSliding={onDimSliding} /> : null}
@@ -367,6 +372,11 @@ function SettingsSheet({
           {page.kind === 'ptt' ? (
             <>
               <PttDevicesPage onAddDevice={onAddDevice} onOpenDevice={onOpenDevice} />
+              {Platform.OS === 'ios' ? (
+                <SettingsSection>
+                  <SettingsNavRow label="AirPods talk target" onPress={onOpenAirPodsTarget} />
+                </SettingsSection>
+              ) : null}
               {Platform.OS === 'ios' ? <WatchSettingsSection onOpenTargets={onOpenWatchTargets} /> : null}
             </>
           ) : null}
@@ -398,6 +408,8 @@ function headerForPage(page: SettingsPage, deviceName?: string): { title: string
       return { title: 'Keyboard shortcuts', backLabel: 'Layout' };
     case 'main-button':
       return { title: 'Main button target', backLabel: 'Layout' };
+    case 'airpods-target':
+      return { title: 'AirPods talk target', backLabel: 'Accessories' };
     case 'arrange':
       return { title: 'Edit targets', backLabel: 'Layout' };
     case 'add-targets':
@@ -478,17 +490,19 @@ function LayoutSettingsPage({
   );
 }
 
-function MainButtonSettingsPage() {
+function MainButtonSettingsPage({ airPods = false }: { airPods?: boolean }) {
   const store = useSessionStore();
   const key = mainButtonStorageKey(store.activeProfileId, store.productionId);
-  const stored = store.mainButtonTargets[key] ?? '';
+  const stored = (airPods ? store.airPodsTargets[key] : store.mainButtonTargets[key]) ?? '';
+  const replySelected = airPods ? stored === 'reply' : !stored;
   const selfId = store.identity?.kind === 'user' ? store.identity.id : null;
   const candidates = mainButtonCandidates(store.targets, selfId);
   const known = candidates.some((target) => talkTargetIdentity(target) === stored);
 
   return (
     <SettingsSection>
-      <SettingsRow label="Reply" selected={!stored} onPress={() => session.setMainButtonTarget('')} />
+      {airPods ? <SettingsRow label="Follow main button" selected={!stored} onPress={() => session.setAirPodsTarget(null)} /> : null}
+      <SettingsRow label="Reply" selected={replySelected} onPress={() => airPods ? session.setAirPodsTarget('reply') : session.setMainButtonTarget('')} />
       {candidates.map((target) => {
         const identity = talkTargetIdentity(target);
         const kind = target.type === 'conference' ? 'Conference' : 'User';
@@ -498,14 +512,14 @@ function MainButtonSettingsPage() {
             label={target.label}
             value={kind}
             selected={stored === identity}
-            onPress={() => session.setMainButtonTarget(identity)}
+            onPress={() => airPods ? session.setAirPodsTarget(identity) : session.setMainButtonTarget(identity)}
           />
         );
       })}
-      {stored && !known ? <SettingsRow label="Unavailable target" value="Saved" selected /> : null}
+      {stored && !known && !replySelected ? <SettingsRow label="Unavailable target" value="Saved" selected /> : null}
       <SettingsHint
-        full="Reply is the web client default. Pick a target to pin the bottom button. The choice is saved for this profile and production."
-        compact="Reply, or pin one target. Saved for this production."
+        full={airPods ? 'Choose where an AirPods click starts talking. Saved for this profile and production.' : 'Reply is the web client default. Pick a target to pin the bottom button. The choice is saved for this profile and production.'}
+        compact={airPods ? 'Saved for this production.' : 'Reply, or pin one target. Saved for this production.'}
       />
     </SettingsSection>
   );

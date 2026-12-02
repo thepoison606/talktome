@@ -6,14 +6,21 @@ public final class TalkToMeAudioSessionModule: Module {
   public func definition() -> ModuleDefinition {
     Name("TalkToMeAudioSession")
 
-    Events("onAudioRouteChange")
+    Events("onAudioRouteChange", "onHeadsetMuteChange")
 
     OnCreate {
       self.controller.onRouteChange = { [weak self] in
         guard let self else { return }
         self.sendEvent("onAudioRouteChange", self.controller.routeSnapshot())
       }
+      self.controller.onHeadsetMuteChange = { [weak self] muted in
+        self?.sendEvent("onHeadsetMuteChange", ["muted": muted])
+      }
     }
+
+    AsyncFunction("syncHeadsetMute") { (enabled: Bool, muted: Bool) in
+      self.controller.syncHeadsetMute(enabled: enabled, muted: muted)
+    }.runOnQueue(.main)
 
     Function("isAvailable") {
       true

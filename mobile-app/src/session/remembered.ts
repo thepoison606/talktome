@@ -32,7 +32,7 @@ type RememberedProfile = {
   guest?: RememberedGuest;
 };
 
-function readMainButtonTargets(value: unknown): Record<string, string> {
+function readTargetSelections(value: unknown): Record<string, string> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return {};
   }
@@ -53,7 +53,8 @@ export async function loadProfileBundle(): Promise<ProfileBundle> {
         leftHanded: typeof parsed.leftHanded === 'boolean' ? parsed.leftHanded : undefined,
         lockMultipleTargets:
           typeof parsed.lockMultipleTargets === 'boolean' ? parsed.lockMultipleTargets : undefined,
-        mainButtonTargets: readMainButtonTargets(parsed.mainButtonTargets),
+        mainButtonTargets: readTargetSelections(parsed.mainButtonTargets),
+        airPodsTargets: readTargetSelections(parsed.airPodsTargets),
         watchTargetSelections: readWatchTargetSelections(parsed.watchTargetSelections),
         bigMainButton: parsed.bigMainButton === true,
       };

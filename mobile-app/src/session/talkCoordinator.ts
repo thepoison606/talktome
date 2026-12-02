@@ -233,10 +233,10 @@ export class TalkCoordinator {
     return useSessionStore.getState().replyTarget;
   }
 
-  resolvedMainButton(): ResolvedMainButton {
+  resolvedMainButton(override?: string): ResolvedMainButton {
     const state = useSessionStore.getState();
     return resolveMainButton({
-      storedIdentity: state.mainButtonTargets[mainButtonStorageKey(state.activeProfileId, state.productionId)],
+      storedIdentity: override ?? state.mainButtonTargets[mainButtonStorageKey(state.activeProfileId, state.productionId)],
       targets: state.targets,
       replyTarget: state.replyTarget,
       canTalk: (target) => this.canTalkTo(target),
@@ -258,8 +258,14 @@ export class TalkCoordinator {
     await this.pressTalk(resolved.target);
   }
 
-  async lockMainButton(): Promise<void> {
-    const resolved = this.resolvedMainButton();
+  async lockAirPodsTarget(): Promise<void> {
+    const state = useSessionStore.getState();
+    const choice = state.airPodsTargets[mainButtonStorageKey(state.activeProfileId, state.productionId)];
+    await this.lockMainButton(choice === 'reply' ? '' : choice);
+  }
+
+  async lockMainButton(override?: string): Promise<void> {
+    const resolved = this.resolvedMainButton(override);
     if (!resolved.target) {
       return;
     }

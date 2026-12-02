@@ -9,6 +9,8 @@ import {
   setWebRTCAudioEnabled,
   startBackgroundKeepalive,
   stopBackgroundKeepalive,
+  subscribeHeadsetMute,
+  syncHeadsetMute,
 } from '../audio/session';
 import {
   shouldOwnAudioSession,
@@ -453,7 +455,18 @@ export class BackgroundCoordinator {
     this.c.mediaCoordinator.publishAudioDevices();
     subscribeAudioRoutes((snapshot) => {
       this.c.mediaCoordinator.publishAudioDevices(snapshot);
+      if (Platform.OS === 'ios') this.syncHeadsetTalkState();
     });
+    if (Platform.OS === 'ios') {
+      useSessionStore.subscribe((state, previous) => {
+        if (state.operatorReady !== previous.operatorReady || state.talking !== previous.talking) {
+          this.syncHeadsetTalkState();
+        }
+      });
+      subscribeHeadsetMute((muted) => {
+        void this.applyHeadsetMute(muted).catch(() => {});
+      });
+    }
     subscribeWatchRemote({
       onTalkStart: (command) => {
         void this.watchTalk.handle(command, 'start');
@@ -482,6 +495,22 @@ export class BackgroundCoordinator {
       fgsAvailable: foregroundServiceAvailable(),
       audioSessionAvailable: audioSessionAvailable(),
     });
+  }
+
+  private syncHeadsetTalkState(): void {
+    const { operatorReady, talking } = useSessionStore.getState();
+    void syncHeadsetMute(operatorReady, !talking).catch(() => {});
+  }
+
+  private async applyHeadsetMute(muted: boolean): Promise<void> {
+    const { operatorReady, talking, audioRoutes } = useSessionStore.getState();
+    try {
+      if (!operatorReady || !audioRoutes.some(route => route.selected && route.kind === 'bluetooth')) return;
+      if (muted) await this.c.talk.unlockTalk();
+      else if (!talking) await this.c.talk.lockAirPodsTarget();
+    } finally {
+      this.syncHeadsetTalkState();
+    }
   }
 
   publishBleState(state: BleConnectionState): void {

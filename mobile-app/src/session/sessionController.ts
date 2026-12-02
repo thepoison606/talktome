@@ -222,6 +222,7 @@ export class SessionController {
       leftHanded: bundle.leftHanded ?? false,
       lockMultipleTargets: bundle.lockMultipleTargets ?? false,
       mainButtonTargets: bundle.mainButtonTargets ?? {},
+      airPodsTargets: bundle.airPodsTargets ?? {},
       watchTargetSelections: bundle.watchTargetSelections ?? {},
       bigMainButton: bundle.bigMainButton === true,
       audioSessionAvailable: audioSessionAvailable(),
@@ -746,6 +747,7 @@ export class SessionController {
       lockMultipleTargets: next.lockMultipleTargets,
       tapToLock: next.tapToLock,
       mainButtonTargets: next.mainButtonTargets,
+      airPodsTargets: next.airPodsTargets,
       watchTargetSelections: next.watchTargetSelections,
       bigMainButton: next.bigMainButton,
       productionId: next.productionId,
@@ -830,6 +832,7 @@ export class SessionController {
       leftHanded: this.leftHandedExplicit ? state.leftHanded : undefined,
       lockMultipleTargets: this.lockMultipleTargetsExplicit ? state.lockMultipleTargets : undefined,
       mainButtonTargets: state.mainButtonTargets,
+      airPodsTargets: state.airPodsTargets,
       watchTargetSelections: state.watchTargetSelections,
       bigMainButton: this.bigMainButtonExplicit ? state.bigMainButton : undefined,
     };
@@ -874,6 +877,16 @@ export class SessionController {
     useSessionStore.setState({ mainButtonTargets });
     this.persistLayout();
     this.background.syncPresence();
+  }
+
+  setAirPodsTarget(identity: string | null): void {
+    const state = useSessionStore.getState();
+    const key = mainButtonStorageKey(state.activeProfileId, state.productionId);
+    const airPodsTargets = { ...state.airPodsTargets };
+    if (identity === null) delete airPodsTargets[key];
+    else airPodsTargets[key] = identity;
+    useSessionStore.setState({ airPodsTargets });
+    this.persistLayout();
   }
 
   setWatchTargets(keys: string[] | null): void {
