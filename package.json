@@ -38,6 +38,12 @@
     "pkg": "npm:@yao-pkg/pkg@^6.23.0"
   },
   "overrides": {
+    "mediasoup": {
+      "tar": "7.5.24"
+    },
+    "pkg": {
+      "tar": "8.0.5"
+    },
     "qs": "6.16.1",
     "ws@8": "8.23.0"
   },
