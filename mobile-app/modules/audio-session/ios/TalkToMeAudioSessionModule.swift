@@ -39,37 +39,37 @@ public final class TalkToMeAudioSessionModule: Module {
     AsyncFunction("activateForMonitoring") {
       try self.controller.activateForMonitoring()
       return true
-    }
+    }.runOnQueue(.main)
 
     AsyncFunction("activateForIntercom") {
       try self.controller.activateForIntercom()
       return true
-    }
+    }.runOnQueue(.main)
 
     AsyncFunction("reactivateForOutgoingTalkCapture") {
       try self.controller.reactivateForOutgoingTalkCapture()
       return true
-    }
+    }.runOnQueue(.main)
 
     AsyncFunction("startBackgroundKeepalive") {
       try self.controller.startBackgroundKeepalive()
       return true
-    }
+    }.runOnQueue(.main)
 
     AsyncFunction("stopBackgroundKeepalive") {
       self.controller.stopBackgroundKeepalive()
       return true
-    }
+    }.runOnQueue(.main)
 
     AsyncFunction("deactivate") {
       self.controller.deactivate()
       return true
-    }
+    }.runOnQueue(.main)
 
     AsyncFunction("setWebRTCAudioEnabled") { (enabled: Bool) in
       self.controller.setWebRTCAudioEnabled(enabled)
       return true
-    }
+    }.runOnQueue(.main)
 
     AsyncFunction("updateNowPlaying") { (title: String, detail: String, active: Bool) in
       self.controller.updateNowPlaying(title: title, detail: detail, active: active)

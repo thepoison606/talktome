@@ -384,6 +384,7 @@ export class RemotePanelCoordinator {
       dimFeedsWhileSpeaking: state.operatorAudio.feedDimSelf, dimWhenAddressed: state.operatorAudio.feedDimIncoming,
       audioAutoProcessing: state.operatorAudio.echoCancellation && state.operatorAudio.noiseSuppression && state.operatorAudio.autoGainControl,
       playConnectionSounds: state.operatorAudio.playConnectionSounds,
+      showIncomingLevels: state.operatorAudio.showIncomingLevels,
       leftHandMode: state.leftHanded, lockMultipleTargets: state.lockMultipleTargets,
     };
   }

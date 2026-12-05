@@ -1,8 +1,8 @@
 import { AppState, Platform } from 'react-native';
 
 import { ApiClient } from '../auth/apiClient';
-import type { CookieMap } from '../auth/cookieJar';
-import { SessionConflictError, SessionCookieUnavailableError, TlsUntrustedError } from '../auth/errors';
+import { SESSION_COOKIE_NAME, sessionCookie, type CookieMap } from '../auth/cookieJar';
+import { InvalidCredentialsError, SessionConflictError, SessionCookieUnavailableError, TlsUntrustedError } from '../auth/errors';
 import { HttpRequestTimeoutError, TalkToMeHttp } from '../auth/http';
 import { LocalNetworkUnavailableError } from '../auth/localNetworkRetry';
 import { hasSessionCookie, readNativeCookies } from '../auth/nativeCookies';
@@ -53,18 +53,22 @@ import { readNativeDeviceStatus } from '../protocol/deviceStatus';
 import { createClientStatusReporter } from './clientStatusReporter';
 import {
   loadProfileBundle,
+  loginSessionForProfile,
   passwordForProfile,
   profileCanAutoConnect,
   profileIdentity,
   removeProfile,
   savePasswordForProfile,
+  saveLoginSessionForProfile,
   saveProfileBundle,
   upsertProfile,
   type SavedProfile,
+  type SavedLoginSession,
 } from './remembered';
 import { canAnnounceConnectionRecovery, createConnectionCues, transportReportsLoss } from './connectionCues';
 import { normalizeWatchTargetKeys } from '../watch/selection';
 import { mainButtonStorageKey } from './mainButton';
+import { normalizeLiveActivityTargetKeys } from './liveActivityTargets';
 import { readKeyOverrides, wireKeyOverrides } from '../keyboard/bindings';
 import { hydrateKeyboardPreferences, saveKeyboardOverrides, useKeyboardPreferences } from '../keyboard/preferences';
 import { targetOrderPayload } from './targetOrder';
@@ -94,6 +98,7 @@ export class SessionController {
   private http: TalkToMeHttp | null = null;
   private pendingPassword?: string;
   private pendingLoginToken = false;
+  private takeoverLogin: { identity: OperatorIdentity; profileKey: string } | null = null;
   private certificateRetry?: () => Promise<void>;
   private reconnecting = false;
   private profileAttempt: AbortController | null = null;
@@ -142,6 +147,7 @@ export class SessionController {
       await this.mediaCoordinator.setOperatorAudio({
         feedDimDb: settings.dimAmountDb, feedDimSelf: settings.dimFeedsWhileSpeaking,
         feedDimIncoming: settings.dimWhenAddressed, playConnectionSounds: settings.playConnectionSounds,
+        ...(typeof settings.showIncomingLevels === 'boolean' ? { showIncomingLevels: settings.showIncomingLevels } : {}),
         echoCancellation: settings.audioAutoProcessing, noiseSuppression: settings.audioAutoProcessing,
         autoGainControl: settings.audioAutoProcessing,
       });
@@ -224,6 +230,7 @@ export class SessionController {
       mainButtonTargets: bundle.mainButtonTargets ?? {},
       airPodsTargets: bundle.airPodsTargets ?? {},
       watchTargetSelections: bundle.watchTargetSelections ?? {},
+      liveActivityTargetSelections: bundle.liveActivityTargetSelections ?? {},
       bigMainButton: bundle.bigMainButton === true,
       audioSessionAvailable: audioSessionAvailable(),
       capabilityReason: this.background.capabilityReason({
@@ -311,21 +318,39 @@ export class SessionController {
     token: string;
     rememberPassword?: boolean;
     force?: boolean;
-  }): Promise<void> {
-    this.pendingPassword = input.token;
+  }, resume?: { profileId: string; session: SavedLoginSession }): Promise<void> {
+    this.pendingPassword = input.token || undefined;
     const attempt = this.profileAttempt;
     this.pendingLoginToken = true;
     this.beginConnect(input.serverAddress, useSessionStore.getState().username, input.rememberPassword ?? true);
-    await this.probeAndHealth(() => this.loginWithToken(input));
+    await this.probeAndHealth(() => this.loginWithToken(input, resume));
     if (attempt?.signal.aborted) return;
-    useSessionStore.setState({ statusMessage: 'Signing in with login link…' });
-    const identity = await this.requireApi().loginToken(input.token);
-    if (attempt?.signal.aborted) return;
+    let identity: OperatorIdentity | null = null;
+    if (resume) {
+      useSessionStore.setState({ statusMessage: 'Restoring saved session…' });
+      this.cookies = { [SESSION_COOKIE_NAME]: resume.session.cookie };
+      const current = await this.requireApi().loginSession();
+      if (attempt?.signal.aborted) return;
+      if (current?.id === resume.session.userId) {
+        identity = current;
+      } else {
+        this.cookies = {};
+        await saveLoginSessionForProfile(resume.profileId, undefined).catch(() => {});
+        if (attempt?.signal.aborted) return;
+      }
+    }
+    if (!identity) {
+      if (!input.token) throw new Error('This profile needs a new login link. Scan a new QR code or sign in with a password.');
+      useSessionStore.setState({ statusMessage: 'Signing in with login link…' });
+      identity = await this.requireApi().loginToken(input.token);
+      if (attempt?.signal.aborted) return;
+      await this.attachSessionCookie(input.serverAddress, attempt?.signal);
+      if (attempt?.signal.aborted) return;
+    }
     useSessionStore.setState({ username: identity.name });
-    await this.attachSessionCookie(input.serverAddress, attempt?.signal);
-    if (attempt?.signal.aborted) return;
     if (!(await this.finishIdentity(identity, input.force === true))) return;
     await this.persistCurrentProfile(input.token);
+    await this.rememberQrSession(identity);
   }
 
   async loginGuest(input: { serverAddress: string; displayName?: string; force?: boolean }): Promise<void> {
@@ -408,6 +433,20 @@ export class SessionController {
 
   async takeOver(): Promise<void> {
     const state = useSessionStore.getState();
+    const takeover = this.takeoverLogin;
+    this.takeoverLogin = null;
+    if (takeover?.identity.kind === 'user' && takeover.profileKey === profileIdentity(state.serverAddress, state.username)) {
+      useSessionStore.setState({ status: 'connecting', conflictName: undefined, error: null });
+      try {
+        if (await this.finishIdentity(takeover.identity, true)) {
+          await this.persistCurrentProfile(this.pendingPassword);
+          await this.rememberQrSession(takeover.identity);
+        }
+        return;
+      } catch (error) {
+        if (!(error instanceof SessionCookieUnavailableError)) throw error;
+      }
+    }
     if (state.identity?.kind === 'guest') {
       await this.loginGuest({
         serverAddress: state.serverAddress,
@@ -438,6 +477,26 @@ export class SessionController {
     await this.persistCurrentProfile();
     await this.teardownSession();
     this.applyDisconnectedState({ paused: false, addingProfile: false, statusMessage });
+  }
+
+  private async rememberQrSession(identity: OperatorIdentity | null): Promise<void> {
+    const { activeProfileId, rememberPassword } = useSessionStore.getState();
+    const cookie = sessionCookie(this.cookies);
+    if (!activeProfileId || identity?.kind !== 'user' || typeof identity.id !== 'number'
+      || !this.pendingLoginToken || !rememberPassword || !cookie) return;
+    await saveLoginSessionForProfile(activeProfileId, { cookie, userId: identity.id }).catch(() => {});
+  }
+
+  private async handleSessionTakenOver(): Promise<void> {
+    this.sessionEnding = true;
+    // Taking over an intercom socket does not sign the account out of HTTP.
+    const savingSession = this.rememberQrSession(useSessionStore.getState().identity);
+    await this.teardownSession({ takenOver: true });
+    await savingSession;
+    this.applyDisconnectedState({
+      paused: false, addingProfile: false,
+      statusMessage: 'This session was disconnected because another login took over.',
+    });
   }
 
   async disconnect(): Promise<void> {
@@ -520,16 +579,20 @@ export class SessionController {
         });
         return;
       }
+      if (profile.loginToken) {
+        const savedSession = await loginSessionForProfile(profile.id);
+        if (attempt.signal.aborted) return;
+        if (password || savedSession) {
+          await this.loginWithToken({
+            serverAddress: profile.serverAddress,
+            token: password ?? '',
+            rememberPassword: profile.rememberPassword,
+          }, savedSession ? { profileId: profile.id, session: savedSession } : undefined);
+          return;
+        }
+      }
       if (!password) {
         useSessionStore.setState({ addingProfile: true, status: 'idle' });
-        return;
-      }
-      if (profile.loginToken) {
-        await this.loginWithToken({
-          serverAddress: profile.serverAddress,
-          token: password,
-          rememberPassword: profile.rememberPassword,
-        });
         return;
       }
       await this.login({
@@ -544,13 +607,18 @@ export class SessionController {
         useSessionStore.setState({
           addingProfile: true,
           status: 'idle',
-          conflictName: error.existing?.name,
+          conflictName: error.existing?.name ?? profile.username,
           error: null,
         });
         return;
       }
       if (error instanceof TlsUntrustedError) {
         useSessionStore.setState({ addingProfile: true, status: 'idle', error: useSessionStore.getState().pendingCertificate ? null : error.message });
+        return;
+      }
+      if (profile.loginToken && error instanceof InvalidCredentialsError) {
+        this.applyDisconnectedState({ paused: false, addingProfile: true, statusMessage: '' });
+        useSessionStore.setState({ error: 'This profile needs a new login link. Scan a new QR code or sign in with a password.' });
         return;
       }
       try {
@@ -687,7 +755,7 @@ export class SessionController {
     heartbeat.start();
   }
 
-  private async teardownSession(): Promise<void> {
+  private async teardownSession({ takenOver = false }: { takenOver?: boolean } = {}): Promise<void> {
     this.clientStatusReporter?.stop();
     this.clientStatusReporter = null;
     this.sessionEnding = true;
@@ -705,15 +773,21 @@ export class SessionController {
     } catch {
       // ignore
     }
-    try {
-      await this.signaling?.logout();
-    } catch {
-      // ignore
-    }
-    try {
-      await this.api?.logout(identity?.id, this.signaling?.socketId);
-    } catch {
-      // ignore
+    if (!takenOver) {
+      try {
+        await this.signaling?.logout();
+      } catch {
+        // ignore
+      }
+      try {
+        await this.api?.logout(identity?.id, this.signaling?.socketId);
+      } catch {
+        // ignore
+      }
+      const profileId = useSessionStore.getState().activeProfileId;
+      if (profileId && this.pendingLoginToken) {
+        await saveLoginSessionForProfile(profileId, undefined).catch(() => {});
+      }
     }
     this.signaling?.disconnect();
     this.media = null;
@@ -736,6 +810,7 @@ export class SessionController {
     status?: SessionUiState['status'];
     statusMessage: string;
   }): void {
+    this.takeoverLogin = null;
     const next = useSessionStore.getState();
     useSessionStore.setState({
       ...initialState,
@@ -749,6 +824,7 @@ export class SessionController {
       mainButtonTargets: next.mainButtonTargets,
       airPodsTargets: next.airPodsTargets,
       watchTargetSelections: next.watchTargetSelections,
+      liveActivityTargetSelections: next.liveActivityTargetSelections,
       bigMainButton: next.bigMainButton,
       productionId: next.productionId,
       productionName: next.productionName,
@@ -834,6 +910,7 @@ export class SessionController {
       mainButtonTargets: state.mainButtonTargets,
       airPodsTargets: state.airPodsTargets,
       watchTargetSelections: state.watchTargetSelections,
+      liveActivityTargetSelections: state.liveActivityTargetSelections,
       bigMainButton: this.bigMainButtonExplicit ? state.bigMainButton : undefined,
     };
   }
@@ -842,6 +919,7 @@ export class SessionController {
     this.leftHandedExplicit = true;
     useSessionStore.setState({ leftHanded });
     this.persistLayout();
+    this.background.syncPresence();
   }
 
   setLockMultipleTargets(lockMultipleTargets: boolean): void {
@@ -904,6 +982,18 @@ export class SessionController {
     void this.persistCurrentProfile();
   }
 
+  setLiveActivityTargets(keys: string[]): void {
+    const state = useSessionStore.getState();
+    const scope = mainButtonStorageKey(state.activeProfileId, state.productionId);
+    const selections = { ...state.liveActivityTargetSelections };
+    const targets = normalizeLiveActivityTargetKeys(keys);
+    if (targets.length) selections[scope] = targets;
+    else delete selections[scope];
+    useSessionStore.setState({ liveActivityTargetSelections: selections });
+    this.persistLayout();
+    this.background.syncPresence();
+  }
+
   private bindSignaling(signaling: SignalingClient): void {
     signaling.handlers = {
       onTargetEditPermissions: permissions => useSessionStore.setState(permissions),
@@ -955,11 +1045,9 @@ export class SessionController {
         this.background.syncPresence();
       },
       onSessionKicked: (info) => {
-        const message =
-          info.reason === 'duplicate-login'
-            ? 'This session was disconnected because another login took over.'
-            : 'The session was disconnected by the server.';
-        void this.logout(message);
+        if (this.signaling !== signaling || this.sessionEnding) return;
+        if (info.reason === 'duplicate-login') void this.handleSessionTakenOver();
+        else void this.logout('The session was disconnected by the server.');
       },
       onTargetsUpdated: () => {
         void this.mediaCoordinator.refreshTargets();
@@ -1060,7 +1148,7 @@ export class SessionController {
         const sameStaleSocket =
           Boolean(this.lastSocketId) && register.existing?.socketId === this.lastSocketId;
         if (!sameStaleSocket) {
-          await this.logout('Could not re-register after reconnect.');
+          await this.handleSessionTakenOver();
           return;
         }
         register = await signaling.register(
@@ -1151,6 +1239,7 @@ export class SessionController {
 
   private beginConnect(serverAddress: string, username: string, rememberPassword: boolean): void {
     this.sessionEnding = false;
+    this.takeoverLogin = null;
     this.certificateRetry = undefined;
     useSessionStore.setState({
       status: 'connecting',
@@ -1265,11 +1354,13 @@ export class SessionController {
     if (this.signaling !== signaling) return false;
 
     if (isRegisterConflict(register)) {
+      const { serverAddress, username } = useSessionStore.getState();
+      this.takeoverLogin = { identity, profileKey: profileIdentity(serverAddress, username) };
       signaling.disconnect();
       this.signaling = null;
       useSessionStore.setState({
         status: 'idle',
-        conflictName: register.existing?.name,
+        conflictName: register.existing?.name ?? identity.name,
         statusMessage: '',
       });
       throw new SessionConflictError(register.existing);
@@ -1472,6 +1563,12 @@ export class SessionController {
   }
 
   // Media façade.
+  async incomingAudioStats(targetKeys: ReadonlySet<string>) {
+    const media = this.media;
+    const stats = await media?.incomingAudioStats(targetKeys);
+    return media === this.media ? stats : undefined;
+  }
+
   audioPreference(target: TalkTarget): TargetAudioPreference {
     return this.mediaCoordinator.audioPreference(target);
   }

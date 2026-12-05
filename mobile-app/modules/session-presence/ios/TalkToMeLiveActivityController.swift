@@ -14,6 +14,9 @@ struct TalkToMePresenceAttributes: ActivityAttributes {
     var audioActive: Bool
     var talking: Bool
     var listening: Bool
+    var targetActions: [TalkToMeTargetAction]? = nil
+    var leftHanded: Bool? = nil
+    var replyReceiving: Bool? = nil
   }
 
   var name: String
@@ -36,15 +39,17 @@ final class TalkToMeLiveActivityController {
   static let terminateTimeout: TimeInterval = 2.0
 
   private static let log = Logger(subsystem: "io.github.leeo86.talktome-mobile", category: "LiveActivity")
+  private static let timingLog = Logger(subsystem: "io.github.leeo86.talktome-mobile", category: "LiveActivityTiming")
 
-  func update(state: TalkToMePresenceState) {
+  @discardableResult
+  func update(state: TalkToMePresenceState, confirm: Bool) -> Task<Void, Never> {
+    let queuedAt = ProcessInfo.processInfo.systemUptime
     let content = Self.content(from: state)
     if !state.connected {
-      Self.endAll(finalContent: content)
-      return
+      return Self.endAll(finalContent: content)
     }
-    TalkToMeLiveActivityQueue.enqueue {
-      await Self.requestOrUpdate(content)
+    return TalkToMeLiveActivityQueue.enqueue(latestOnly: !confirm) {
+      await Self.requestOrUpdate(content, queuedAt: queuedAt)
     }
   }
 
@@ -82,13 +87,25 @@ final class TalkToMeLiveActivityController {
     }
   }
 
-  private static func requestOrUpdate(_ content: TalkToMePresenceAttributes.ContentState) async {
+  private static func requestOrUpdate(_ content: TalkToMePresenceAttributes.ContentState, queuedAt: TimeInterval) async {
     if !ActivityAuthorizationInfo().areActivitiesEnabled {
       log.error("Live Activities are disabled in iOS Settings")
       return
     }
     if let activity = Activity<TalkToMePresenceAttributes>.activities.first {
+      let previous = activity.content.state
+      guard previous != content else { return }
+      let talkChanged = previous.talking != content.talking
+        || previous.targetActions?.map({ $0.talking ?? $0.locked }) != content.targetActions?.map({ $0.talking ?? $0.locked })
+      let startedAt = ProcessInfo.processInfo.systemUptime
+      if talkChanged {
+        timingLog.notice("ActivityKit update start queuedAt=\(queuedAt, privacy: .public) uptime=\(startedAt, privacy: .public) talking=\(content.talking, privacy: .public)")
+      }
       await activity.update(ActivityContent(state: content, staleDate: nil))
+      if talkChanged {
+        let elapsed = (ProcessInfo.processInfo.systemUptime - startedAt) * 1000
+        timingLog.notice("ActivityKit update return elapsedMs=\(elapsed, privacy: .public)")
+      }
       return
     }
     do {
@@ -110,7 +127,10 @@ final class TalkToMeLiveActivityController {
       detail: state.detail,
       audioActive: state.audioActive,
       talking: state.talking,
-      listening: state.listening
+      listening: state.listening,
+      targetActions: state.targetActions,
+      leftHanded: state.leftHanded,
+      replyReceiving: state.replyReceiving
     )
   }
 
@@ -131,20 +151,32 @@ final class TalkToMeLiveActivityController {
 private enum TalkToMeLiveActivityQueue {
   private static let lock = NSLock()
   private static var tail: Task<Void, Never>?
+  private static var generation: UInt64 = 0
 
   @discardableResult
-  static func enqueue(_ job: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+  static func enqueue(latestOnly: Bool = false, _ job: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
     lock.lock()
     defer { lock.unlock() }
     let previous = tail
+    generation &+= 1
+    let version = generation
     let next = Task.detached(priority: .userInitiated) {
       if let previous {
         await previous.value
       }
+      // Skip superseded snapshots. Finish an in-flight update and preserve all
+      // end jobs to keep the launch and disconnect ordering intact.
+      if latestOnly && !isCurrent(version) { return }
       await job()
     }
     tail = next
     return next
+  }
+
+  private static func isCurrent(_ version: UInt64) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return generation == version
   }
 }
 #endif

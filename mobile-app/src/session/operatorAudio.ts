@@ -18,6 +18,7 @@ export type OperatorAudioSettings = {
   feedDimDb: number;
   /** Web client "Play connection sounds". Disconnect and reconnect tones. */
   playConnectionSounds: boolean;
+  showIncomingLevels: boolean;
   volumeFader: boolean;
   echoCancellation: boolean;
   noiseSuppression: boolean;
@@ -30,6 +31,7 @@ export const DEFAULT_OPERATOR_AUDIO: OperatorAudioSettings = {
   feedDimIncoming: true,
   feedDimDb: DEFAULT_FEED_DIM_DB,
   playConnectionSounds: true,
+  showIncomingLevels: false,
   volumeFader: false,
   echoCancellation: true,
   noiseSuppression: true,
@@ -41,6 +43,7 @@ const BOOLEAN_KEYS = [
   'feedDimSelf',
   'feedDimIncoming',
   'playConnectionSounds',
+  'showIncomingLevels',
   'volumeFader',
   'echoCancellation',
   'noiseSuppression',
@@ -55,6 +58,7 @@ export function normalizeOperatorAudio(
     feedDimIncoming: value?.feedDimIncoming !== false,
     feedDimDb: normalizeFeedDimDb(value?.feedDimDb),
     playConnectionSounds: value?.playConnectionSounds !== false,
+    showIncomingLevels: value?.showIncomingLevels === true,
     volumeFader: Boolean(value?.volumeFader),
     echoCancellation: value?.echoCancellation !== false,
     noiseSuppression: value?.noiseSuppression !== false,
@@ -86,6 +90,9 @@ export function operatorAudioServerDefaults(
   }
   if (typeof defaults.playConnectionSounds === 'boolean') {
     mapped.playConnectionSounds = defaults.playConnectionSounds;
+  }
+  if (typeof defaults.showIncomingLevels === 'boolean') {
+    mapped.showIncomingLevels = defaults.showIncomingLevels;
   }
   if (typeof defaults.audioAutoProcessing === 'boolean') {
     mapped.echoCancellation = defaults.audioAutoProcessing;

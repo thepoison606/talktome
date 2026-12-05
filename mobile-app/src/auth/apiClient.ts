@@ -103,6 +103,14 @@ export class ApiClient {
     return decodeUserIdentity(await readJson<OperatorIdentity>(response));
   }
 
+  async loginSession(): Promise<OperatorIdentity | null> {
+    const response = await this.http.request('/login/session');
+    if ([204, 401, 403, 404].includes(response.status)) return null;
+    if (!response.ok) throw await this.serverError(response);
+    const identity = await readJson<OperatorIdentity>(response);
+    return identity?.kind === 'user' ? decodeUserIdentity(identity) : null;
+  }
+
   async loginGuest(name?: string): Promise<OperatorIdentity> {
     const response = await this.http.request('/login/guest', {
       method: 'POST',

@@ -40,6 +40,15 @@ it.each([
 });
 
 describe('panel Talk ownership', () => {
+  it('does not publish an active lock when background audio preparation fails', async () => {
+    const { c, talk, media } = fixture();
+    c.background.prepareAudioForTalk.mockRejectedValue(new Error('Microphone unavailable.'));
+    await talk.lockTalk(a);
+    await expect(talk.lockRemote(a)).rejects.toThrow('Microphone unavailable.');
+    expect(store.state).toMatchObject({ talking: false, talkLocked: false, error: 'Microphone unavailable.' });
+    expect(media.startTalking).not.toHaveBeenCalled();
+  });
+
   it('releases a keyboard key during microphone startup and does not start late', async () => {
     const { c, talk, media } = fixture();
     let ready!: () => void;

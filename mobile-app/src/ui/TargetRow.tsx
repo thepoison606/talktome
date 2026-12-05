@@ -25,6 +25,7 @@ import {
   targetAvatarBackground,
 } from './icons';
 import { FeedVideoPlayer } from './FeedVideoPlayer';
+import { IncomingLevelMeter } from './IncomingLevelMeter';
 import { colors } from './theme';
 import { useKeyboardActivity } from '../keyboard/activity';
 import { conferenceSpeakingLabel, targetActivity } from './targetActivity';
@@ -79,6 +80,7 @@ export function TargetRow({
   const feedStopped = useSessionStore((state) => state.stoppedFeedKeys.includes(key));
   const feedOnline = useSessionStore((state) => state.activeFeedKeys.includes(key));
   const volumeFader = useSessionStore((state) => state.operatorAudio.volumeFader);
+  const showIncomingLevels = useSessionStore((state) => state.operatorAudio.showIncomingLevels);
   const canTalk = session.canTalkTo(target);
   // Web `#targets-list .talk-btn` always paints the walkie, including offline
   // users. Feeds and listen-only conferences have no talk button.
@@ -253,6 +255,7 @@ export function TargetRow({
         stopped={feedStopped} height={Math.max(0, videoHeight - 2)} /></View> : null}
     <View pointerEvents={canToggleVideo ? "box-none" : "auto"} style={[rowStyle, videoExpanded && { flex: 0, borderWidth: 0, borderRadius: 0, backgroundColor: 'transparent', opacity: 1 }]}>
       {avatar}
+      {showIncomingLevels ? <IncomingLevelMeter targetKey={key} label={target.label} /> : null}
       {talkZone}
       <View
         pointerEvents={canToggleVideo ? "box-none" : "auto"}

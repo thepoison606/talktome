@@ -12,6 +12,7 @@ final class TalkToMeAudioSessionController {
   private let notificationCenter: NotificationCenter
   private var observers: [NSObjectProtocol] = []
   private var activeProfile = "idle"
+  private var sessionInterrupted = false
   private var wantsBackgroundReceiveKeepalive = false
   private var backgroundTask = UIBackgroundTaskIdentifier.invalid
   private var routePreference = TalkToMeAudioRoutePreference()
@@ -149,28 +150,14 @@ final class TalkToMeAudioSessionController {
   }
 
   func reactivateForOutgoingTalkCapture() throws {
-    setWebRTCAudioEnabled(false)
-    try configureIntercom(AVAudioSession.sharedInstance())
-    try AVAudioSession.sharedInstance().setActive(true)
-    try applyPreferredRoute(AVAudioSession.sharedInstance())
-    notifyWebRTCActivated()
-    activeProfile = "intercom"
-    Thread.sleep(forTimeInterval: 0.02)
-    setWebRTCAudioEnabled(true)
-    clearNowPlaying()
+    try activate(profile: "intercom")
   }
 
   func startBackgroundKeepalive() throws {
     beginBackgroundTask()
     do {
-      try configureIntercom(AVAudioSession.sharedInstance())
-      try AVAudioSession.sharedInstance().setActive(true)
-      try applyPreferredRoute(AVAudioSession.sharedInstance())
-      notifyWebRTCActivated()
-      setWebRTCAudioEnabled(true)
+      try activate(profile: "keepalive")
       wantsBackgroundReceiveKeepalive = true
-      activeProfile = "keepalive"
-      clearNowPlaying()
     } catch {
       endBackgroundTask()
       throw error
@@ -192,6 +179,7 @@ final class TalkToMeAudioSessionController {
     try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     notifyWebRTCDeactivated()
     activeProfile = "idle"
+    sessionInterrupted = false
     clearNowPlaying()
   }
 
@@ -262,6 +250,16 @@ final class TalkToMeAudioSessionController {
 
   private func activate(profile: String) throws {
     let session = AVAudioSession.sharedInstance()
+    #if canImport(WebRTC)
+    if activeProfile != "idle", !sessionInterrupted, session.category == .playAndRecord,
+       RTCAudioSession.sharedInstance().isActive {
+      // Disabling manual audio stops and uninitializes the VoiceProcessingIO unit.
+      // Keep the warmed microphone open during foreground/background handoffs.
+      setWebRTCAudioEnabled(true)
+      activeProfile = profile
+      return
+    }
+    #endif
     try configureIntercom(session)
     try session.setActive(true)
     try applyPreferredRoute(session)
@@ -271,6 +269,7 @@ final class TalkToMeAudioSessionController {
     notifyWebRTCActivated()
     setWebRTCAudioEnabled(true)
     activeProfile = profile
+    sessionInterrupted = false
     clearNowPlaying()
   }
 
@@ -492,23 +491,22 @@ final class TalkToMeAudioSessionController {
       try? applyPreferredRoute(session)
       onRouteChange?()
     case AVAudioSession.mediaServicesWereResetNotification, AVAudioSession.interruptionNotification:
+      guard activeProfile != "idle" else { return }
       if notification.name == AVAudioSession.interruptionNotification {
         guard
           let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-          let type = AVAudioSession.InterruptionType(rawValue: rawType),
-          type == .ended
+          let type = AVAudioSession.InterruptionType(rawValue: rawType)
         else {
           return
         }
+        sessionInterrupted = true
+        if type == .began { return }
       }
       if wantsBackgroundReceiveKeepalive {
         beginBackgroundTask()
       }
-      try? configureIntercom(session)
-      try? session.setActive(true)
-      try? applyPreferredRoute(session)
-      notifyWebRTCActivated()
-      setWebRTCAudioEnabled(true)
+      sessionInterrupted = true
+      try? activate(profile: activeProfile)
       onRouteChange?()
     default:
       break

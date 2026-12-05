@@ -38,6 +38,7 @@ export type SessionUiState = {
   mainButtonTargets: Record<string, string>;
   airPodsTargets: Record<string, string>;
   watchTargetSelections: WatchTargetSelections;
+  liveActivityTargetSelections: Record<string, string[]>;
   bigMainButton: boolean;
   replyTarget: TalkTarget | null;
   loginOptions: LoginOptions | null;
@@ -140,6 +141,7 @@ export const initialState: SessionUiState = {
   mainButtonTargets: {},
   airPodsTargets: {},
   watchTargetSelections: {},
+  liveActivityTargetSelections: {},
   bigMainButton: false,
   replyTarget: null,
   loginOptions: null,

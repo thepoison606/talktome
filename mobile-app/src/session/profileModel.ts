@@ -1,4 +1,5 @@
 import type { WatchTargetSelections } from '../watch/selection';
+import type { LiveActivityTargetSelections } from './liveActivityTargets';
 
 export type RememberedGuest = {
   guestId: string;
@@ -29,6 +30,7 @@ export type ProfileBundle = {
   airPodsTargets?: Record<string, string>;
   /** Profile+production key → selected Watch targets; missing key means all. */
   watchTargetSelections?: WatchTargetSelections;
+  liveActivityTargetSelections?: LiveActivityTargetSelections;
   /** Undefined means off. */
   bigMainButton?: boolean;
 };

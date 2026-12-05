@@ -19,6 +19,7 @@ import { loadTalkLinkToken } from '../talk/talkLink';
 import { fgsStatusLabel } from '../background/fgs';
 import { FEED_DIM_DB_OPTIONS, dimDbFromSliderPosition, sliderPositionFromDimDb } from '../session/operatorAudio';
 import { mainButtonCandidates, mainButtonStorageKey, resolveMainButton } from '../session/mainButton';
+import { liveActivityTargetCandidates, MAX_LIVE_ACTIVITY_TARGETS } from '../session/liveActivityTargets';
 import { session, useSessionStore } from '../session/store';
 import { setSessionSheetDismissGestureEnabled, useSessionSheetOpen } from './sessionSheetState';
 import { talkTargetIdentity, type TalkTarget } from '../protocol';
@@ -51,6 +52,7 @@ type SettingsPage =
   | { kind: 'profiles' }
   | { kind: 'layout' }
   | { kind: 'keyboard' }
+  | { kind: 'live-activity-targets' }
   | { kind: 'main-button' }
   | { kind: 'airpods-target' }
   | { kind: 'arrange' }
@@ -132,6 +134,7 @@ export function SessionSheet({ onClose }: { onClose: () => void }) {
     onOpenProfiles: () => push({ kind: 'profiles' }),
     onOpenLayout: () => push({ kind: 'layout' }),
     onOpenKeyboard: () => push({ kind: 'keyboard' }),
+    onOpenLiveActivityTargets: () => push({ kind: 'live-activity-targets' }),
     onOpenMainButton: () => push({ kind: 'main-button' }),
     onOpenAirPodsTarget: () => push({ kind: 'airpods-target' }),
     onOpenArrange: () => push({ kind: 'arrange' }),
@@ -299,6 +302,7 @@ function SettingsSheet({
   onOpenProfiles,
   onOpenLayout,
   onOpenKeyboard,
+  onOpenLiveActivityTargets,
   onOpenMainButton,
   onOpenAirPodsTarget,
   onOpenArrange,
@@ -320,6 +324,7 @@ function SettingsSheet({
   onOpenProfiles: () => void;
   onOpenLayout: () => void;
   onOpenKeyboard: () => void;
+  onOpenLiveActivityTargets: () => void;
   onOpenMainButton: () => void;
   onOpenAirPodsTarget: () => void;
   onOpenArrange: () => void;
@@ -361,8 +366,10 @@ function SettingsSheet({
           {page.kind === 'profiles' ? <ProfilesPage onClose={onClose} /> : null}
 
           {page.kind === 'layout' ? (
-            <LayoutSettingsPage onOpenMainButton={onOpenMainButton} onOpenArrange={onOpenArrange} onOpenKeyboard={onOpenKeyboard} />
+            <LayoutSettingsPage onOpenMainButton={onOpenMainButton} onOpenArrange={onOpenArrange}
+              onOpenKeyboard={onOpenKeyboard} onOpenLiveActivityTargets={onOpenLiveActivityTargets} />
           ) : null}
+          {page.kind === 'live-activity-targets' ? <LiveActivityTargetsSettingsPage /> : null}
           {page.kind === 'main-button' ? <MainButtonSettingsPage /> : null}
           {page.kind === 'airpods-target' ? <MainButtonSettingsPage airPods /> : null}
           {page.kind === 'keyboard' ? <KeyboardSettingsPage /> : null}
@@ -406,6 +413,8 @@ function headerForPage(page: SettingsPage, deviceName?: string): { title: string
       return { title: 'Layout', backLabel: 'Session' };
     case 'keyboard':
       return { title: 'Keyboard shortcuts', backLabel: 'Layout' };
+    case 'live-activity-targets':
+      return { title: 'Live Activity targets', backLabel: 'Layout' };
     case 'main-button':
       return { title: 'Main button target', backLabel: 'Layout' };
     case 'airpods-target':
@@ -433,10 +442,12 @@ function LayoutSettingsPage({
   onOpenMainButton,
   onOpenArrange,
   onOpenKeyboard,
+  onOpenLiveActivityTargets,
 }: {
   onOpenMainButton: () => void;
   onOpenArrange: () => void;
   onOpenKeyboard: () => void;
+  onOpenLiveActivityTargets: () => void;
 }) {
   const store = useSessionStore();
   const audio = store.operatorAudio;
@@ -447,6 +458,8 @@ function LayoutSettingsPage({
     canTalk: (target) => session.canTalkTo(target),
   });
   const canEditTargets = store.identity?.kind === 'user';
+  const liveActivityTargetCount =
+    store.liveActivityTargetSelections[mainButtonStorageKey(store.activeProfileId, store.productionId)]?.length ?? 0;
 
   return (
     <>
@@ -458,6 +471,8 @@ function LayoutSettingsPage({
         />
         <SettingsNavRow label="Main button target" value={main.label} onPress={onOpenMainButton} />
         <SettingsNavRow label="Keyboard shortcuts" value="1–9 · Space" onPress={onOpenKeyboard} />
+        {Platform.OS === 'ios' && <SettingsNavRow label="Live Activity targets"
+          value={`${liveActivityTargetCount} / ${MAX_LIVE_ACTIVITY_TARGETS}`} onPress={onOpenLiveActivityTargets} />}
         <SettingsSwitchRow label="Tap to lock" value={store.tapToLock} onValueChange={(value) => session.setTapToLock(value)} />
         <SettingsSwitchRow
           label="Big main button"
@@ -477,6 +492,11 @@ function LayoutSettingsPage({
           compact="Slide-to-lock adds targets. Tap a locked card to drop it."
         />
         <SettingsSwitchRow
+          label="Incoming level meters"
+          value={audio.showIncomingLevels}
+          onValueChange={(value) => session.setOperatorAudio({ showIncomingLevels: value })}
+        />
+        <SettingsSwitchRow
           label="Horizontal volume fader"
           value={audio.volumeFader}
           onValueChange={(value) => session.setOperatorAudio({ volumeFader: value })}
@@ -487,6 +507,35 @@ function LayoutSettingsPage({
         />
       </SettingsSection>
     </>
+  );
+}
+
+function LiveActivityTargetsSettingsPage() {
+  const store = useSessionStore();
+  const scope = mainButtonStorageKey(store.activeProfileId, store.productionId);
+  const selected = store.liveActivityTargetSelections[scope] ?? [];
+  const selfId = store.identity?.kind === 'user' ? store.identity.id : null;
+  const candidates = liveActivityTargetCandidates(store.targets, selfId);
+  const known = new Set(candidates.map(talkTargetIdentity));
+  const toggle = (key: string) => {
+    session.setLiveActivityTargets(selected.includes(key) ? selected.filter(value => value !== key) : [...selected, key]);
+  };
+  return (
+    <SettingsSection title="Additional talk buttons">
+      <SettingsFootnote>
+        Choose up to two targets for this profile and production. Reply and Disconnect are always shown.
+      </SettingsFootnote>
+      {candidates.map(target => {
+        const key = talkTargetIdentity(target);
+        const checked = selected.includes(key);
+        return <SettingsRow multiple key={key} label={target.label}
+          value={target.type === 'conference' ? 'Conference' : 'User'} selected={checked}
+          onPress={checked || selected.length < MAX_LIVE_ACTIVITY_TARGETS ? () => toggle(key) : undefined} />;
+      })}
+      {selected.filter(key => !known.has(key)).map(key => (
+        <SettingsRow multiple key={key} label="Unavailable target" selected onPress={() => toggle(key)} />
+      ))}
+    </SettingsSection>
   );
 }
 

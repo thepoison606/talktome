@@ -43,10 +43,18 @@ export function resolveReplyTalkTarget(input: {
   lastReply?: TalkTarget | null;
   fallback?: TalkTarget | null;
 }): TalkTarget | null {
-  const fromIncoming =
-    talkTargetFromIncomingEntry(input.incoming.replyTarget, input.targets, input.peers) ??
-    talkTargetFromIncomingEntry(latestAddressed(input.incoming), input.targets, input.peers);
-  return fromIncoming ?? rematchTalkTarget(input.lastReply, input.targets) ?? input.fallback ?? null;
+  const entries = [input.incoming.replyTarget, latestAddressed(input.incoming)];
+  const denied = new Set<string>();
+  for (const entry of entries) {
+    const target = talkTargetFromIncomingEntry(entry, input.targets, input.peers);
+    if (!target) continue;
+    const key = talkTargetIdentity(target);
+    if (entry?.canReply === false || !target.canTalk) denied.add(key);
+    else if (!denied.has(key)) return target;
+  }
+  const sticky = rematchTalkTarget(input.lastReply, input.targets);
+  if (sticky?.canTalk && !denied.has(talkTargetIdentity(sticky))) return sticky;
+  return denied.size === 0 && sticky?.canTalk !== false ? input.fallback ?? null : null;
 }
 
 /** Web `lastTarget` stays sticky; refresh it against the current target list for labels only. */
