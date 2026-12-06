@@ -32,6 +32,7 @@ export type ServerClientDefaults = {
   dimWhenAddressed?: boolean;
   audioAutoProcessing?: boolean;
   playConnectionSounds?: boolean;
+  showIncomingLevels?: boolean;
   leftHandMode?: boolean;
   bigMainButton?: boolean;
   lockMultipleTargets?: boolean;
@@ -44,6 +45,7 @@ const BOOLEAN_KEYS = [
   'dimWhenAddressed',
   'audioAutoProcessing',
   'playConnectionSounds',
+  'showIncomingLevels',
   'leftHandMode',
   'bigMainButton',
   'lockMultipleTargets',

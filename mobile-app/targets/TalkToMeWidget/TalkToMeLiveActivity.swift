@@ -13,6 +13,9 @@ struct TalkToMePresenceAttributes: ActivityAttributes {
     var audioActive: Bool
     var talking: Bool
     var listening: Bool
+    var targetActions: [TalkToMeTargetAction]? = nil
+    var leftHanded: Bool? = nil
+    var replyReceiving: Bool? = nil
   }
 
   var name: String
@@ -27,39 +30,23 @@ struct TalkToMeLiveActivity: Widget {
       // was still alive (file protection / probe false-dead). Swipe-kill
       // dismisses the island from the app process via Activity.end(.immediate).
       TalkToMeLockScreenView(state: context.state)
-        .padding()
+        .padding((context.state.targetActions?.isEmpty ?? true) ? 16 : 12)
         .activityBackgroundTint(Color.black.opacity(0.82))
         .activitySystemActionForegroundColor(.white)
     } dynamicIsland: { context in
       DynamicIsland {
         DynamicIslandExpandedRegion(.leading) {
-          VStack(alignment: .leading, spacing: 4) {
-            TalkToMeMark(size: 32, filled: true)
-            Text("Talktome")
-              .font(.caption2.weight(.semibold))
-              .foregroundStyle(.secondary)
-          }
+          TalkToMeMark(size: 46, filled: true)
         }
         DynamicIslandExpandedRegion(.center) {
-          VStack(alignment: .leading, spacing: 2) {
-            ForEach(presenceLines(context.state.title), id: \.self) { line in
-              Text(line)
-                .font(.headline)
-                .foregroundStyle(isOutgoingTalkLine(line) ? talkGreen : .white)
-                .minimumScaleFactor(0.8)
-            }
-            Text(context.state.detail)
-              .font(.subheadline)
-              .foregroundStyle(.secondary)
-              .minimumScaleFactor(0.8)
-          }
+          TalkToMePresenceStatus(state: context.state)
         }
         DynamicIslandExpandedRegion(.trailing) {
           AudioAnalyzer(talking: context.state.talking, listening: context.state.listening)
         }
         DynamicIslandExpandedRegion(.bottom) {
           if context.state.connected, #available(iOS 17.0, *) {
-            TalkToMeSessionActions(talking: context.state.talking)
+            TalkToMeLiveActivityActions(state: context.state)
           }
         }
       } compactLeading: {
@@ -69,8 +56,10 @@ struct TalkToMeLiveActivity: Widget {
       } minimal: {
         if context.state.talking || context.state.listening {
           AudioAnalyzer(talking: context.state.talking, listening: context.state.listening, compact: true)
+            .transition(.identity)
         } else {
           TalkToMeMark(size: 18)
+            .transition(.identity)
         }
       }
     }
@@ -79,33 +68,76 @@ struct TalkToMeLiveActivity: Widget {
 
 struct TalkToMeLockScreenView: View {
   let state: TalkToMePresenceAttributes.ContentState
+  private var hasTargets: Bool { state.targetActions?.isEmpty == false }
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
+    VStack(alignment: .leading, spacing: hasTargets ? 6 : 10) {
       HStack(spacing: 12) {
-        VStack(alignment: .leading, spacing: 4) {
-          TalkToMeMark(size: 36, filled: true)
-          Text("Talktome")
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.secondary)
-        }
-        VStack(alignment: .leading, spacing: 2) {
-          ForEach(presenceLines(state.title), id: \.self) { line in
-            Text(line)
-              .font(.headline)
-              .foregroundStyle(isOutgoingTalkLine(line) ? talkGreen : .white)
-          }
-          Text(state.detail)
-            .font(.subheadline)
-            .foregroundStyle(.secondary)
-        }
+        TalkToMeMark(size: hasTargets ? 44 : 50, filled: true)
+        TalkToMePresenceStatus(state: state)
         Spacer()
         AudioAnalyzer(talking: state.talking, listening: state.listening)
       }
       if state.connected, #available(iOS 17.0, *) {
-        TalkToMeSessionActions(talking: state.talking)
+        TalkToMeLiveActivityActions(state: state)
       }
     }
+  }
+}
+
+@available(iOS 17.0, *)
+private struct TalkToMeLiveActivityActions: View {
+  let state: TalkToMePresenceAttributes.ContentState
+
+  private var replyTitle: String {
+    let detail = state.detail
+    return detail.hasPrefix("Reply: ") || detail.hasPrefix("Talk: ") ? detail : "Reply"
+  }
+
+  var body: some View {
+    TalkToMeSessionActions(talking: state.talking, targets: state.targetActions ?? [],
+      liveActivity: true, leftHanded: state.leftHanded == true,
+      liveActivityReplyTitle: replyTitle, replyReceiving: state.replyReceiving == true)
+  }
+}
+
+private struct TalkToMePresenceStatus: View {
+  let state: TalkToMePresenceAttributes.ContentState
+  private var hasTargets: Bool { state.targetActions?.isEmpty == false }
+  private var showsDetail: Bool {
+    if #available(iOS 17.0, *), state.connected { return false }
+    return true
+  }
+
+  var body: some View {
+    let title = state.title.hasPrefix("Locked · ")
+      ? "Talking · " + state.title.dropFirst("Locked · ".count) : state.title
+    let lines = hasTargets ? [title] : title.split(separator: ",").map {
+      $0.trimmingCharacters(in: .whitespaces)
+    }.filter { !$0.isEmpty }
+    VStack(alignment: .leading, spacing: 2) {
+      // Keep each display row's identity when its text changes.
+      ForEach(lines.indices, id: \.self) { index in
+        let line = lines[index]
+        Text(line)
+          .font(.title3.weight(.semibold))
+          .foregroundStyle(line.hasPrefix("Talking ·") ? liveActivityTalkTint : .white)
+          .lineLimit(hasTargets ? 1 : nil)
+          .minimumScaleFactor(0.8)
+          .contentTransition(.identity)
+          .transition(.identity)
+      }
+      if showsDetail {
+        Text(state.detail)
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+          .lineLimit(hasTargets ? 1 : nil)
+          .minimumScaleFactor(0.8)
+          .contentTransition(.identity)
+      }
+    }
+    .animation(nil, value: title)
+    .animation(nil, value: state.detail)
   }
 }
 
@@ -132,8 +164,7 @@ struct TalkToMeMark: View {
   }
 }
 
-private let listenYellow = Color(red: 0.98, green: 0.78, blue: 0.22)
-private let talkGreen = Color(red: 0.46, green: 0.95, blue: 0.72)
+let listeningGreen = Color(red: 117 / 255, green: 242 / 255, blue: 184 / 255)
 
 struct AudioAnalyzer: View {
   var talking = false
@@ -153,6 +184,8 @@ struct AudioAnalyzer: View {
       }
       .frame(height: compact ? 18 : 28)
     }
+    .animation(nil, value: talking)
+    .animation(nil, value: listening)
   }
 
   private func barColor(index: Int, active: Bool) -> Color {
@@ -160,12 +193,12 @@ struct AudioAnalyzer: View {
       return Color.white.opacity(0.22)
     }
     if talking && listening {
-      return index < 3 ? listenYellow : talkGreen
+      return index < 3 ? listeningGreen : liveActivityTalkTint
     }
     if talking {
-      return talkGreen
+      return liveActivityTalkTint
     }
-    return listenYellow
+    return listeningGreen
   }
 
   private func barHeight(t: Double, index: Int) -> CGFloat {
@@ -175,12 +208,4 @@ struct AudioAnalyzer: View {
     let n = (sin(phase) + 1) / 2
     return minH + CGFloat(n) * (maxH - minH)
   }
-}
-
-private func presenceLines(_ title: String) -> [String] {
-  title.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-}
-
-private func isOutgoingTalkLine(_ line: String) -> Bool {
-  line.hasPrefix("Talking ·") || line.hasPrefix("Locked ·")
 }

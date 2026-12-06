@@ -12,9 +12,11 @@ export type PanelSettings = {
   pendingProductionId?: number;
 };
 
-export type PanelAudioSettings = Required<Omit<ServerClientDefaults, 'bigMainButton' | 'tapToLock' | 'targetAppearance'>> & {
+export type PanelAudioSettings = Required<Omit<ServerClientDefaults,
+  'bigMainButton' | 'tapToLock' | 'targetAppearance' | 'showIncomingLevels'>> & {
   bigMainButton?: boolean;
   tapToLock?: boolean;
+  showIncomingLevels?: boolean;
   userInputGainDb: number;
   voiceTriggerEnabled: boolean;
   voiceTriggerTarget: string;

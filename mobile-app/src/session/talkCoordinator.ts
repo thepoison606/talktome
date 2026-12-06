@@ -95,17 +95,18 @@ export class TalkCoordinator {
 
   async lockRemote(target: TalkTarget): Promise<void> {
     if (this.isLocked(target)) return;
-    if (!this.canTalkTo(target) || !this.c.media) throw new Error('Talk target is not available.');
+    const media = this.c.media;
+    if (!this.canTalkTo(target) || !media) throw new Error('Talk target is not available.');
     const generation = this.generation;
-    await this.c.background.prepareAudioForTalk();
-    if (generation !== this.generation) return;
-    this.c.lockedTargets = useSessionStore.getState().lockMultipleTargets
-      ? addTalkTarget(this.c.lockedTargets, target) : [target];
-    this.c.overrideFrom = null;
-    this.c.talkingTargets = this.c.lockedTargets.reduce(addTalkTarget, this.c.talkingTargets.filter(item => this.hasHold(item)));
-    this.publishTalkState(true);
     try {
-      await this.c.media.startTalking(this.c.talkingTargets, true, () => this.mediaTalkState());
+      await this.c.background.prepareAudioForTalk();
+      if (generation !== this.generation || media !== this.c.media) return;
+      this.c.lockedTargets = useSessionStore.getState().lockMultipleTargets
+        ? addTalkTarget(this.c.lockedTargets, target) : [target];
+      this.c.overrideFrom = null;
+      this.c.talkingTargets = this.c.lockedTargets.reduce(addTalkTarget, this.c.talkingTargets.filter(item => this.hasHold(item)));
+      this.publishTalkState(true);
+      await media.startTalking(this.c.talkingTargets, true, () => this.mediaTalkState());
     } catch (error) {
       if (generation === this.generation) this.failTalk(error);
       throw error;
@@ -154,19 +155,19 @@ export class TalkCoordinator {
       return;
     }
     const generation = this.generation;
-    await this.c.background.prepareAudioForTalk();
-    if (generation !== this.generation || media !== this.c.media) return;
-    this.c.talkingTargets = addTalkTarget(this.c.talkingTargets, target);
-    // Multi-lock adds this target to the existing lock set; single-lock
-    // locks the whole current talking set (previous locks were already
-    // replaced by the pressTalk override path).
-    this.c.lockedTargets =
-      useSessionStore.getState().lockMultipleTargets && this.c.lockedTargets.length > 0
-        ? addTalkTarget(this.c.lockedTargets, target)
-        : this.c.talkingTargets;
-    this.c.overrideFrom = null;
-    this.publishTalkState(true);
     try {
+      await this.c.background.prepareAudioForTalk();
+      if (generation !== this.generation || media !== this.c.media) return;
+      this.c.talkingTargets = addTalkTarget(this.c.talkingTargets, target);
+      // Multi-lock adds this target to the existing lock set; single-lock
+      // locks the whole current talking set (previous locks were already
+      // replaced by the pressTalk override path).
+      this.c.lockedTargets =
+        useSessionStore.getState().lockMultipleTargets && this.c.lockedTargets.length > 0
+          ? addTalkTarget(this.c.lockedTargets, target)
+          : this.c.talkingTargets;
+      this.c.overrideFrom = null;
+      this.publishTalkState(true);
       await media.startTalking(this.c.talkingTargets, true, () => this.mediaTalkState());
       useSessionStore.setState({
         statusMessage: `Locked to ${this.c.talkingTargets.map((item) => item.label).join(', ')}.`,
@@ -233,10 +234,10 @@ export class TalkCoordinator {
     return useSessionStore.getState().replyTarget;
   }
 
-  resolvedMainButton(): ResolvedMainButton {
+  resolvedMainButton(override?: string): ResolvedMainButton {
     const state = useSessionStore.getState();
     return resolveMainButton({
-      storedIdentity: state.mainButtonTargets[mainButtonStorageKey(state.activeProfileId, state.productionId)],
+      storedIdentity: override ?? state.mainButtonTargets[mainButtonStorageKey(state.activeProfileId, state.productionId)],
       targets: state.targets,
       replyTarget: state.replyTarget,
       canTalk: (target) => this.canTalkTo(target),
@@ -258,8 +259,14 @@ export class TalkCoordinator {
     await this.pressTalk(resolved.target);
   }
 
-  async lockMainButton(): Promise<void> {
-    const resolved = this.resolvedMainButton();
+  async lockAirPodsTarget(): Promise<void> {
+    const state = useSessionStore.getState();
+    const choice = state.airPodsTargets[mainButtonStorageKey(state.activeProfileId, state.productionId)];
+    await this.lockMainButton(choice === 'reply' ? '' : choice);
+  }
+
+  async lockMainButton(override?: string): Promise<void> {
+    const resolved = this.resolvedMainButton(override);
     if (!resolved.target) {
       return;
     }

@@ -47,6 +47,43 @@ describe('native panel media lifecycle', () => {
     finish(new Map([['candidate', { type: 'candidate-pair', selected: true, currentRoundTripTime: 0.024 }]]));
     expect(await pending).toEqual({ roundTripMs: null, packetLossPercent: null });
   });
+
+  it('only samples visible audio consumers and drops a feed stopped during sampling', async () => {
+    const { engine, signaling } = fixture();
+    const report = new Map();
+    let finish!: (value: typeof report) => void;
+    const getStats = vi.fn(() => new Promise<typeof report>(resolve => { finish = resolve; }));
+    const consume = vi.fn(async ({ id }: { id: string }) => ({
+      id, closed: false, paused: false, track: { id: `${id}-track`, kind: 'audio', enabled: true },
+      rtpParameters: { encodings: [{ ssrc: 44 }] }, resume: vi.fn(), pause: vi.fn(), close: vi.fn(),
+    }));
+    Object.assign(signaling, {
+      consume: vi.fn(async (id: string) => ({ id, producerId: id, kind: 'audio', rtpParameters: {} })),
+      resumeConsumer: vi.fn(),
+    });
+    Object.assign(engine, { device: { rtpCapabilities: {} },
+      recvTransport: { closed: false, connectionState: 'connected', getStats, consume } });
+    await engine.consumeProducer({
+      peerId: 'remote', producerId: 'audio', kind: 'audio',
+      route: { kind: 'feed', id: 1 }, appData: { type: 'feed', id: 1 },
+    });
+    expect(await engine.incomingAudioStats(new Set(['user-1']))).toBeNull();
+    expect(getStats).not.toHaveBeenCalled();
+
+    const targets = new Set(['feed-1']);
+    const visible = engine.incomingAudioStats(targets);
+    finish(report);
+    expect(await visible).toEqual({
+      report, bindings: [{ id: 'audio', targetKey: 'feed-1', trackId: 'audio-track', ssrc: 44 }],
+    });
+    const stopping = engine.incomingAudioStats(targets);
+    await engine.setStoppedFeedKeys(['feed-1']);
+    finish(report);
+    expect(await stopping).toEqual({ report, bindings: [] });
+    expect(await engine.incomingAudioStats(targets)).toBeNull();
+    expect(getStats).toHaveBeenCalledTimes(2);
+  });
+
   it('shares one microphone acquisition between concurrent talk inputs', async () => {
     const f = fixture(); await Promise.all([f.engine.startTalking([target]), f.engine.startTalking([target])]);
     expect(mocks.getUserMedia).toHaveBeenCalledOnce(); expect(f.transport.produce).toHaveBeenCalledOnce();

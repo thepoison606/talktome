@@ -19,7 +19,36 @@ function fixture() {
   return { c, media, talk: new TalkCoordinator(c as unknown as SessionController) };
 }
 
+it.each([
+  [undefined, a],
+  ['conference-2', b],
+  ['reply', b],
+  ['conference-9', undefined],
+])('uses AirPods choice %s for the active profile and production', async (choice, target) => {
+  Object.assign(store.state, {
+    activeProfileId: 'profile',
+    productionId: 7,
+    targets: [a, b],
+    replyTarget: b,
+    mainButtonTargets: { 'profile:7': 'conference-1' },
+    airPodsTargets: { 'profile:7': choice, 'profile:8': 'conference-2' },
+  });
+  const { c, talk } = fixture();
+  await talk.lockAirPodsTarget();
+  expect(c.lockedTargets).toEqual(target ? [target] : []);
+  expect(talk.resolvedMainButton().target).toEqual(a);
+});
+
 describe('panel Talk ownership', () => {
+  it('does not publish an active lock when background audio preparation fails', async () => {
+    const { c, talk, media } = fixture();
+    c.background.prepareAudioForTalk.mockRejectedValue(new Error('Microphone unavailable.'));
+    await talk.lockTalk(a);
+    await expect(talk.lockRemote(a)).rejects.toThrow('Microphone unavailable.');
+    expect(store.state).toMatchObject({ talking: false, talkLocked: false, error: 'Microphone unavailable.' });
+    expect(media.startTalking).not.toHaveBeenCalled();
+  });
+
   it('releases a keyboard key during microphone startup and does not start late', async () => {
     const { c, talk, media } = fixture();
     let ready!: () => void;

@@ -80,6 +80,12 @@ describe('operatorAudio', () => {
     expect(resolveOperatorAudio({})).toEqual(DEFAULT_OPERATOR_AUDIO);
   });
 
+  it('defaults incoming meters to off and respects the explicit choice', () => {
+    expect(resolveOperatorAudio({}).showIncomingLevels).toBe(false);
+    expect(resolveOperatorAudio({}, { showIncomingLevels: true }).showIncomingLevels).toBe(true);
+    expect(resolveOperatorAudio({ showIncomingLevels: false }, { showIncomingLevels: true }).showIncomingLevels).toBe(false);
+  });
+
   it('dims feeds when addressed by default, not while speaking', () => {
     expect(
       shouldDuckFeeds({

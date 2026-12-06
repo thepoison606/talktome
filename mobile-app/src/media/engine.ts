@@ -36,6 +36,7 @@ import {
 } from './consumerBudget';
 import { STANDARD_OPUS, talkGumConstraints, type OpusProfile } from './opus';
 import { summarizeNetworkReports, type MediaNetworkStats } from './networkStats';
+import type { IncomingAudioBinding } from './incomingAudioLevels';
 
 type RemoteConsumer = {
   producer: ActiveProducer;
@@ -101,6 +102,34 @@ export class MediaEngine {
     const reports = await Promise.allSettled(transports.map(transport => transport.getStats()));
     if (generation !== this.mediaGeneration) return { roundTripMs: null, packetLossPercent: null };
     return summarizeNetworkReports(reports.flatMap(report => report.status === 'fulfilled' ? [report.value] : []));
+  }
+
+  async incomingAudioStats(targetKeys: ReadonlySet<string>) {
+    const transport = this.recvTransport;
+    if (!transport || transport.closed || transport.connectionState !== 'connected') return null;
+    const generation = this.mediaGeneration;
+    const active = (remote: RemoteConsumer) => {
+      const key = producerTargetKey(remote.producer);
+      const { consumer } = remote;
+      return remote.resumed && !consumer.closed && !consumer.paused
+        && consumer.track.readyState !== 'ended' && !consumer.track.muted && consumer.track.enabled
+        && targetKeys.has(key) && !this.stoppedFeedKeys.has(key);
+    };
+    const candidates = [...this.remotes.values()].filter(active);
+    if (!candidates.length) return null;
+
+    // One native bridge call for all the audio consumers on the receive transport.
+    const report = await transport.getStats();
+    if (generation !== this.mediaGeneration || transport.closed || transport.connectionState !== 'connected') return null;
+    const bindings: IncomingAudioBinding[] = candidates
+      .filter(remote => this.remotes.get(remote.producer.producerId) === remote && active(remote))
+      .map(({ producer, consumer }) => ({
+        id: consumer.id,
+        targetKey: producerTargetKey(producer),
+        trackId: consumer.track.id,
+        ssrc: consumer.rtpParameters.encodings?.[0]?.ssrc,
+      }));
+    return { report, bindings };
   }
 
   setIceOverride(servers: IceServer[]): void {
