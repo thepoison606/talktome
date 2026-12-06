@@ -1,4 +1,5 @@
 import { readWatchTargetSelections } from '../watch/selection';
+import { readLiveActivityTargetSelections } from './liveActivityTargets';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 
@@ -23,6 +24,9 @@ const LEGACY_PROFILE_KEY = 'talktome.remembered-profile';
 const LEGACY_PASSWORD_KEY = 'talktome.remembered-password';
 const PROFILES_KEY = 'talktome.saved-profiles';
 const PASSWORDS_KEY = 'talktome.profile-passwords';
+const LOGIN_SESSIONS_KEY = 'talktome.profile-login-sessions';
+
+export type SavedLoginSession = { cookie: string; userId: number };
 
 type RememberedProfile = {
   serverAddress: string;
@@ -32,7 +36,7 @@ type RememberedProfile = {
   guest?: RememberedGuest;
 };
 
-function readMainButtonTargets(value: unknown): Record<string, string> {
+function readTargetSelections(value: unknown): Record<string, string> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return {};
   }
@@ -53,8 +57,10 @@ export async function loadProfileBundle(): Promise<ProfileBundle> {
         leftHanded: typeof parsed.leftHanded === 'boolean' ? parsed.leftHanded : undefined,
         lockMultipleTargets:
           typeof parsed.lockMultipleTargets === 'boolean' ? parsed.lockMultipleTargets : undefined,
-        mainButtonTargets: readMainButtonTargets(parsed.mainButtonTargets),
+        mainButtonTargets: readTargetSelections(parsed.mainButtonTargets),
+        airPodsTargets: readTargetSelections(parsed.airPodsTargets),
         watchTargetSelections: readWatchTargetSelections(parsed.watchTargetSelections),
+        liveActivityTargetSelections: readLiveActivityTargetSelections(parsed.liveActivityTargetSelections),
         bigMainButton: parsed.bigMainButton === true,
       };
     } catch {
@@ -91,7 +97,34 @@ export async function removeProfile(profileId: string, bundle: ProfileBundle): P
   };
   await saveProfileBundle(next);
   await savePasswordForProfile(profileId, undefined);
+  await saveLoginSessionForProfile(profileId, undefined);
   return next;
+}
+
+async function loadLoginSessions(): Promise<Record<string, SavedLoginSession>> {
+  try {
+    const raw = await SecureStore.getItemAsync(LOGIN_SESSIONS_KEY);
+    if (!raw) return {};
+    const records = JSON.parse(raw) as Record<string, Partial<SavedLoginSession> | null>;
+    return Object.fromEntries(Object.entries(records).filter((entry): entry is [string, SavedLoginSession] => {
+      const session = entry[1];
+      return typeof session?.cookie === 'string' && session.cookie !== ''
+        && Number.isSafeInteger(session.userId);
+    }));
+  } catch {
+    return {};
+  }
+}
+
+export async function loginSessionForProfile(profileId: string): Promise<SavedLoginSession | undefined> {
+  return (await loadLoginSessions())[profileId];
+}
+
+export async function saveLoginSessionForProfile(profileId: string, session: SavedLoginSession | undefined): Promise<void> {
+  const sessions = await loadLoginSessions();
+  if (session) sessions[profileId] = session;
+  else delete sessions[profileId];
+  await SecureStore.setItemAsync(LOGIN_SESSIONS_KEY, JSON.stringify(sessions));
 }
 
 async function loadPasswords(): Promise<Record<string, string>> {

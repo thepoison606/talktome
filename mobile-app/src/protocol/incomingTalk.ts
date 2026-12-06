@@ -70,6 +70,7 @@ export function parseIncomingTalkEntry(payload: unknown): IncomingTalkEntry | nu
       ? (replyTargetType as IncomingTalkEntry['replyTargetType'])
       : undefined,
     replyTargetId: item.replyTargetId as IncomingTalkEntry['replyTargetId'],
+    ...(typeof item.canReply === 'boolean' ? { canReply: item.canReply } : {}),
     at: asNumber(item.at),
   };
 }

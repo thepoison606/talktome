@@ -1,6 +1,7 @@
 import { requireNativeModule } from 'expo-modules-core';
 
 import { clearNowPlaying } from '../audio/session';
+import type { LiveActivityAction } from './liveActivityTargets';
 import {
   PRESENCE_DISCONNECT_LABEL,
   presenceTalkButtonLabel,
@@ -20,15 +21,25 @@ export type PresenceNativeSnapshot = {
   actionTarget: string;
   talkLabel: string;
   disconnectLabel: string;
+  targetActions: LiveActivityAction[];
+  replyReceiving: boolean;
+  leftHanded: boolean;
+  confirmLiveActivity?: boolean;
 };
 
 type NativePresence = {
   isAvailable?: () => boolean;
   update?: (snapshot: PresenceNativeSnapshot) => Promise<boolean>;
-  addListener?: (
-    eventName: 'onTalkShortcut' | 'onDisconnectShortcut' | 'onAppTerminating',
-    listener: () => void,
-  ) => { remove: () => void };
+  finishLiveActivityTalkAction?: (requestId: string) => Promise<void>;
+  addListener?: <K extends keyof PresenceEvents>(eventName: K, listener: PresenceEvents[K]) => { remove: () => void };
+};
+
+type PresenceEvents = {
+  onTalkShortcut: () => void;
+  onDisconnectShortcut: () => void;
+  onAppTerminating: () => void;
+  onTargetShortcut: (event: { id: string }) => void;
+  onLiveActivityTalkAction: (event: { requestId: string; targetActionId?: string }) => void;
 };
 
 let cached: NativePresence | null | undefined;
@@ -46,7 +57,13 @@ function loadNative(): NativePresence | null {
   return cached;
 }
 
-export function publishSessionPresence(snapshot: PresenceSnapshot): void {
+export async function publishSessionPresence(
+  snapshot: PresenceSnapshot,
+  targetActions: LiveActivityAction[],
+  leftHanded: boolean,
+  replyReceiving: boolean,
+  confirmLiveActivity = false,
+): Promise<void> {
   const lines = presenceWidgetLines(snapshot);
   const payload: PresenceNativeSnapshot = {
     connected: snapshot.connected,
@@ -60,10 +77,15 @@ export function publishSessionPresence(snapshot: PresenceSnapshot): void {
     actionTarget: snapshot.actionTarget ?? '',
     talkLabel: presenceTalkButtonLabel(snapshot),
     disconnectLabel: PRESENCE_DISCONNECT_LABEL,
+    targetActions,
+    replyReceiving,
+    leftHanded,
+    confirmLiveActivity,
   };
-  void loadNative()?.update?.(payload);
+  const update = loadNative()?.update?.(payload);
   // Live Activity / widget stay on Lock Screen. Do not register Now Playing.
   void clearNowPlaying();
+  await update?.catch(() => undefined);
 }
 
 export function subscribeTalkShortcut(onTalk: () => void): () => void {
@@ -78,9 +100,21 @@ export function subscribeAppTerminating(onTerminating: () => void): () => void {
   return subscribePresenceEvent('onAppTerminating', onTerminating);
 }
 
-function subscribePresenceEvent(
-  eventName: 'onTalkShortcut' | 'onDisconnectShortcut' | 'onAppTerminating',
-  listener: () => void,
+export function subscribeTargetShortcut(onTarget: PresenceEvents['onTargetShortcut']): () => void {
+  return subscribePresenceEvent('onTargetShortcut', onTarget);
+}
+
+export function subscribeLiveActivityTalkAction(onTalk: PresenceEvents['onLiveActivityTalkAction']): () => void {
+  return subscribePresenceEvent('onLiveActivityTalkAction', onTalk);
+}
+
+export async function finishLiveActivityTalkAction(requestId: string): Promise<void> {
+  await loadNative()?.finishLiveActivityTalkAction?.(requestId);
+}
+
+function subscribePresenceEvent<K extends keyof PresenceEvents>(
+  eventName: K,
+  listener: PresenceEvents[K],
 ): () => void {
   const native = loadNative();
   if (!native?.addListener) {

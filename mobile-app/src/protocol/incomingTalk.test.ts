@@ -38,11 +38,13 @@ describe('parseIncomingTalkState', () => {
           targetId: 2,
           replyTargetType: 'conference',
           replyTargetId: 2,
+          canReply: false,
         },
       },
     });
     expect(state?.addressedNow).toHaveLength(1);
     expect(state?.replyTarget?.replyTargetType).toBe('conference');
     expect(state?.replyTarget?.replyTargetId).toBe(2);
+    expect(state?.replyTarget?.canReply).toBe(false);
   });
 });

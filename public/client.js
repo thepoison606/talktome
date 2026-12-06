@@ -3917,6 +3917,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const conferenceLabels = new Map();
 
   const audioElements = new Map();
+  const idleSafariTalkAudioElements = [];
   readActiveAudioOutput = async () => {
     // Read the sinks actually used by Web Audio/media, not the saved preference.
     const sinks = new Set();
@@ -5859,6 +5860,7 @@ let cachedOperatorTargets = null;
     earlyClosedConsumerIds.clear();
     earlyClosedStreamKeys.clear();
     pendingAutoplayAudios.clear();
+    idleSafariTalkAudioElements.splice(0).forEach(disposeDetachedAudioElement);
     activeFeedKeys.clear();
     confAudioElements.clear();
     feedAudioElements.clear();
@@ -5954,12 +5956,23 @@ let cachedOperatorTargets = null;
       return;
     }
     if (!entry.audio) return;
-    pendingAutoplayAudios.delete(entry.audio);
-    pendingAudioPlayPromises.delete(entry.audio);
-    try { entry.audio.pause?.(); } catch {}
-    try { entry.audio.srcObject = null; } catch {}
-    try { entry.audio.removeAttribute('src'); } catch {}
-    disposeDetachedAudioElement(entry.audio);
+    const audio = entry.audio;
+    if (entry.reuseAudioOnClose && audioEntryMap.get(audio) !== entry) return;
+    pendingAutoplayAudios.delete(audio);
+    pendingAudioPlayPromises.delete(audio);
+    audioEntryMap.delete(audio);
+    try { audio.pause?.(); } catch {}
+    try { audio.srcObject = null; } catch {}
+    if (entry.reuseAudioOnClose && idleSafariTalkAudioElements.length < 16) {
+      // Safari remembers playback permission per element. Keep it mounted and
+      // detached from the old speaker so a new stream can reuse it in a hidden tab.
+      audio.muted = true;
+      audio.volume = 0;
+      idleSafariTalkAudioElements.push(audio);
+      return;
+    }
+    try { audio.removeAttribute('src'); } catch {}
+    disposeDetachedAudioElement(audio);
   }
 
   function shouldDimFeedEntry(entry) {
@@ -6153,6 +6166,7 @@ let cachedOperatorTargets = null;
       if (maybePromise && typeof maybePromise.then === 'function') {
         const trackedPromise = maybePromise
           .then(() => {
+            if (pendingAudioPlayPromises.get(audioEl) !== trackedPromise) return;
             pendingAutoplayAudios.delete(audioEl);
             const startedTrack = audioEl.srcObject?.getAudioTracks?.()?.[0] || null;
             logReceiveDiagnostic('play-started', {
@@ -6172,6 +6186,7 @@ let cachedOperatorTargets = null;
             });
           })
           .catch(err => {
+            if (pendingAudioPlayPromises.get(audioEl) !== trackedPromise) return;
             pendingAutoplayAudios.add(audioEl);
             logReceiveDiagnostic('play-blocked', {
               error: err?.message || String(err),
@@ -10722,19 +10737,26 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
         adaptiveDirectReceive || isiOS || isSafariBrowser
       );
       const ctxForPlayback = (persistentPlaybackBus || shouldUseWebAudioLevelControl) ? ensureAudioContext() : null;
+      // A MediaElementAudioSourceNode permanently binds its audio element to
+      // Web Audio. Reuse plain elements and iOS's separate MediaStream source.
+      const reusableSafariTalkAudio = !isFeed && (isiOS || isSafariBrowser)
+        && (adaptivePlainReceive || adaptiveDirectReceive);
 
       const initVolRaw = getStoredVolume(volumeStorageKey);
       const initVol = Math.max(0, Math.min(1, initVolRaw));
 
       const createIncomingAudioElement = () => {
-        const nextAudio = document.createElement('audio');
+        const reusableAudio = reusableSafariTalkAudio ? idleSafariTalkAudioElements.pop() : null;
+        const nextAudio = reusableAudio || document.createElement('audio');
+        if (!reusableAudio) {
+          nextAudio.autoplay = true;
+          nextAudio.playsInline = true;
+          nextAudio.setAttribute('playsinline', 'true');
+          nextAudio.setAttribute('autoplay', 'true');
+          enforcePitchLock(nextAudio);
+          attachPlaybackAudioDiagnostics(nextAudio, 'incoming-audio-element');
+        }
         nextAudio.srcObject = stream;
-        nextAudio.autoplay = true;
-        nextAudio.playsInline = true;
-        nextAudio.setAttribute('playsinline', 'true');
-        nextAudio.setAttribute('autoplay', 'true');
-        enforcePitchLock(nextAudio);
-        attachPlaybackAudioDiagnostics(nextAudio, 'incoming-audio-element');
         if (supportsAudioOutputSelection() && preferredOutputDeviceId && typeof nextAudio.setSinkId === 'function') {
           nextAudio.setSinkId(preferredOutputDeviceId).catch(err => {
             console.warn('Failed to apply audio output device to new audio element:', err);
@@ -10918,6 +10940,7 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
         playbackBus: persistentPlaybackBus,
         usesMediaElementSource,
         usesSharedAudioElement,
+        reuseAudioOnClose: reusableSafariTalkAudio && !usesMediaElementSource && !usesSharedAudioElement,
         feedDuckingNode,
         lastAppliedLevel: null,
         producerId: effectiveProducerId,

@@ -7,18 +7,27 @@ import { PANEL_AUDIO_DEFAULTS } from '../protocol/remotePanel';
 import { SignalingConnectCancelledError } from '../signaling/client';
 import { SessionController } from './sessionController';
 import { initialState, useSessionStore } from './state';
+import { loginSessionForProfile, saveLoginSessionForProfile, savePasswordForProfile } from './remembered';
 
-const mocks = vi.hoisted(() => ({ registration: {} as Record<string, unknown>, entered: vi.fn(), connect: vi.fn<() => Promise<string>>(), order: [] as string[], probe: vi.fn(), setPins: vi.fn() }));
+const mocks = vi.hoisted(() => ({ registration: {} as Record<string, unknown>, entered: vi.fn(), connect: vi.fn<() => Promise<string>>(), order: [] as string[], probe: vi.fn(), setPins: vi.fn(), secrets: new Map<string, string>() }));
 vi.mock('react-native', () => ({ AppState: { currentState: 'active' }, Platform: { OS: 'android' } }));
 vi.mock('expo-modules-core', () => ({ requireNativeModule: (name: string) => {
   if (name === 'TalkToMeCertTrust') return { probe: mocks.probe, setPins: mocks.setPins };
   throw new Error('No device');
 } }));
-vi.mock('expo-secure-store', () => ({ getItemAsync: vi.fn(async () => null), setItemAsync: vi.fn(async () => {}), deleteItemAsync: vi.fn(async () => {}) }));
+vi.mock('expo-secure-store', () => ({
+  getItemAsync: async (key: string) => mocks.secrets.get(key) ?? null,
+  setItemAsync: async (key: string, value: string) => { mocks.secrets.set(key, value); },
+  deleteItemAsync: async (key: string) => { mocks.secrets.delete(key); },
+}));
 vi.mock('@react-native-async-storage/async-storage', () => ({ default: { getItem: vi.fn(async () => null), setItem: vi.fn(async () => {}) } }));
 vi.mock('../audio/session', () => ({ audioSessionAvailable: () => false, playConnectionCue: vi.fn() }));
 vi.mock('../ble/native', () => ({ startBleNative: vi.fn() }));
-vi.mock('./backgroundCoordinator', () => ({ BackgroundCoordinator: class { syncPresence() {} } }));
+vi.mock('./backgroundCoordinator', () => ({ BackgroundCoordinator: class {
+  syncPresence() {}
+  resetBleAccessorySession() {}
+  async teardownAudioSession() {}
+} }));
 vi.mock('./mediaCoordinator', () => ({ MediaCoordinator: class {
   constructor(private c: SessionController) {}
   async enterOperator(production: Production | null) {
@@ -44,6 +53,7 @@ vi.mock('../signaling/client', async importOriginal => ({ ...await importOrigina
 
 const controllers: SessionController[] = [];
 beforeEach(() => {
+  mocks.secrets.clear();
   mocks.entered.mockClear(); mocks.order = [];
   mocks.connect.mockReset().mockResolvedValue('new-socket');
   mocks.probe.mockReset(); mocks.setPins.mockClear();
@@ -215,10 +225,81 @@ describe('panel registration in the native session', () => {
     expect(c.rememberedPassword()).toBe('');
     mocks.registration = { ok: true };
     await c.takeOver();
-    expect(tokenLogin.mock.calls).toEqual([[token], [token]]);
+    expect(tokenLogin.mock.calls).toEqual([[token]]);
     expect(passwordLogin).not.toHaveBeenCalled();
     expect(vi.mocked(c.persistCurrentProfile)).toHaveBeenCalledWith(token);
     expect(useSessionStore.getState().operatorReady).toBe(true);
+  });
+
+  it('reopens the saved QR profile after a browser takes over, without revoking its HTTP session', async () => {
+    const { c } = fixture();
+    const profile = { id: 'profile', serverAddress: 'https://example.test', username: identity.name,
+      loginToken: true, rememberPassword: true, productionId: 7 };
+    const token = 'old-qr-token';
+    const cookie = 'still-valid-session';
+    await savePasswordForProfile(profile.id, token);
+    useSessionStore.setState({ identity, profiles: [profile], operatorReady: true });
+    const logout = vi.fn();
+    c.api = { logout } as unknown as NonNullable<typeof c.api>;
+    const internals = c as unknown as {
+      handleSessionTakenOver(): Promise<void>;
+      pendingLoginToken: boolean;
+      cookies: Record<string, string>;
+    };
+    internals.pendingLoginToken = true;
+    internals.cookies = { talktome_session: cookie };
+    await internals.handleSessionTakenOver();
+    expect(logout).not.toHaveBeenCalled();
+    expect(useSessionStore.getState()).toMatchObject({ identity: null, operatorReady: false });
+    expect(await loginSessionForProfile(profile.id)).toEqual({ cookie, userId: identity.id });
+
+    // A new controller models returning after iOS has discarded the old process.
+    const { c: reopened } = fixture();
+    useSessionStore.setState({ profiles: [profile] });
+    const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
+      if (String(url).endsWith('/api/v1/health')) return new Response(JSON.stringify({ ok: true }));
+      if (String(url).endsWith('/login/session')) {
+        expect(new Headers(init?.headers).get('Cookie')).toBe(`talktome_session=${cookie}`);
+        return new Response(JSON.stringify(identity));
+      }
+      throw new Error(`Unexpected HTTP request to ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchImpl);
+    try {
+      mocks.registration = { conflict: true, existing: { name: identity.name } };
+      await reopened.connectProfile(profile.id);
+      expect(useSessionStore.getState().conflictName).toBe(identity.name);
+      mocks.registration = { ok: true };
+      await reopened.takeOver();
+      expect(useSessionStore.getState()).toMatchObject({ identity, operatorReady: true });
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('falls back to the saved link if the remembered session has expired', async () => {
+    const { c } = fixture();
+    const profile = { id: 'profile', serverAddress: 'https://example.test', username: identity.name,
+      loginToken: true, rememberPassword: true };
+    useSessionStore.setState({ profiles: [profile] });
+    await savePasswordForProfile(profile.id, 'valid-qr-token');
+    await saveLoginSessionForProfile(profile.id, { cookie: 'expired', userId: 1 });
+    const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
+      if (String(url).endsWith('/api/v1/health')) return new Response(JSON.stringify({ ok: true }));
+      if (String(url).endsWith('/login/session')) return new Response(null, { status: 204 });
+      if (String(url).endsWith('/login/token')) {
+        expect(new Headers(init?.headers).has('Cookie')).toBe(false);
+        expect(JSON.parse(String(init?.body))).toEqual({ token: 'valid-qr-token' });
+        return new Response(JSON.stringify(identity), { headers: { 'Set-Cookie': 'talktome_session=fresh' } });
+      }
+      throw new Error(`Unexpected HTTP request to ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchImpl);
+    try {
+      await c.connectProfile(profile.id);
+      expect(fetchImpl).toHaveBeenCalledTimes(3);
+      expect(useSessionStore.getState()).toMatchObject({ identity, operatorReady: true });
+      expect(await loginSessionForProfile(profile.id)).toEqual({ cookie: 'fresh', userId: 1 });
+    } finally { vi.unstubAllGlobals(); }
   });
 
   it('inherits the big main button default until the user explicitly changes it', async () => {

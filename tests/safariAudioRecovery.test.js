@@ -26,7 +26,10 @@ test('all microphone and feed profiles omit obsolete RTP dtx while retaining Opu
   }
 });
 
-function receiveHarness({ hidden = false, stopped = false, muted = false, blockedPlayback = false, holdResumeAck = false } = {}) {
+function receiveHarness({
+  hidden = false, stopped = false, muted = false, blockedPlayback = false, holdResumeAck = false,
+  requirePreviouslyPlayedElement = false, deferFirstPlay = false,
+} = {}) {
   const events = [];
   const errors = [];
   const audioElements = new Map();
@@ -37,8 +40,12 @@ function receiveHarness({ hidden = false, stopped = false, muted = false, blocke
   const stoppedFeedKeys = new Set(stopped ? ['feed-7'] : []);
   const mutedPeers = new Set(muted ? ['feed-7'] : []);
   const waitingForPackets = [];
+  const pendingAutoplayAudios = new Set();
+  const idleSafariTalkAudioElements = [];
   let resumed = false;
   let acknowledgeResume = null;
+  let rejectFirstPlay = null;
+  let producerSequence = 0;
   const ctx = {
     state: 'interrupted',
     createGain: () => ({ gain: { value: 1 }, connect() {}, disconnect() {} }),
@@ -47,20 +54,24 @@ function receiveHarness({ hidden = false, stopped = false, muted = false, blocke
   };
   function audio() {
     return {
-      paused: true, setAttribute() {},
+      paused: true, setAttribute() {}, removeAttribute() {}, remove() {},
+      pause() { this.paused = true; },
       play() {
         events.push('play');
+        if (hidden && requirePreviouslyPlayedElement && !this.hasPlayed) {
+          return Promise.reject(new Error('Autoplay requires a previously played element'));
+        }
         this.paused = false;
+        this.hasPlayed = true;
+        if (deferFirstPlay && !rejectFirstPlay) {
+          return new Promise((resolve, reject) => { rejectFirstPlay = reject; });
+        }
         if (blockedPlayback) return new Promise(() => {});
         // Safari can wait for the first packet before resolving play().
         return resumed ? Promise.resolve() : new Promise(resolve => waitingForPackets.push(resolve));
       },
     };
   }
-  const consumer = {
-    id: 'consumer-1', track: { readyState: 'live', addEventListener() {} },
-    rtpReceiver: {}, on() {}, pause() { events.push('local-pause'); },
-  };
   const context = {
     console: { info() {}, warn() {}, error(...args) { errors.push(args); } },
     performance, setTimeout, clearTimeout,
@@ -68,7 +79,7 @@ function receiveHarness({ hidden = false, stopped = false, muted = false, blocke
     session: { kind: 'user', userId: 1 }, cachedUsers: [], device: { rtpCapabilities: {} },
     socket: { id: 'listener', connected: true, emit(event, data, done) {
       events.push(event);
-      if (event === 'consume') done({ id: consumer.id, producerId: 'bridge-feed' });
+      if (event === 'consume') done({ id: `consumer-${++producerSequence}`, producerId: data.producerId });
       else {
         if (event === 'resume-consumer') {
           resumed = true;
@@ -78,14 +89,25 @@ function receiveHarness({ hidden = false, stopped = false, muted = false, blocke
         else done({});
       }
     } },
-    recvTransport: { async consume() { return consumer; } },
+    recvTransport: { async consume({ id }) {
+      return {
+        id, track: { id, readyState: 'live', addEventListener() {}, stop() { this.readyState = 'ended'; } },
+        rtpReceiver: {}, on() {}, pause() { events.push('local-pause'); }, close() {},
+      };
+    } },
     audioElements, peerConsumers, targetStreamMap, pendingIncomingConsumeKeys,
+    pendingAutoplayAudios, idleSafariTalkAudioElements, pendingAudioPlayPromises: new WeakMap(),
     feedAudioElements, confAudioElements: new Map(), audioEntryMap: new WeakMap(),
     activeFeedKeys: new Set(), stoppedFeedKeys, mutedPeers,
     defaultVolume: .9, isiOS: true, isSafariBrowser: true, isAndroidBrowser: false,
     preferredOutputDeviceId: '', micPrimed: false, micTrack: null,
     document: { createElement: audio },
-    MediaStream: class { constructor(tracks) { this.tracks = tracks; } getAudioTracks() { return this.tracks; } },
+    window: { setTimeout },
+    MediaStream: class {
+      constructor(tracks) { this.tracks = tracks; }
+      getAudioTracks() { return this.tracks; }
+      getTracks() { return this.tracks; }
+    },
     makeStreamKey: (target, producer) => `${target}::${producer}`,
     takeEarlyClosedStream: () => false, takeEarlyClosedConsumer: () => false,
     logReceiveDiagnostic() {}, closeConsumerOnServer() {},
@@ -99,17 +121,34 @@ function receiveHarness({ hidden = false, stopped = false, muted = false, blocke
     getStoredVolume: () => .65, supportsAudioOutputSelection: () => false,
     enforcePitchLock() {}, attachPlaybackAudioDiagnostics() {}, appendPlaybackAudioElement() {},
     logRemoteAudioPlaybackDecision() {}, syncIncomingLevelMeters() {}, updateSpeakerHighlight() {},
-    registerStreamKey(key, streamKey) { targetStreamMap.set(key, new Set([streamKey])); },
+    registerStreamKey(key, streamKey) {
+      const keys = targetStreamMap.get(key) ?? new Set();
+      keys.add(streamKey);
+      targetStreamMap.set(key, keys);
+    },
+    unregisterStreamKey(key, streamKey) { targetStreamMap.get(key)?.delete(streamKey); },
+    resolveRenderedUserTargetKey: ({ peerId }) => `user-${peerId}`,
     isFeedKey: key => key.startsWith('feed-'), isOperatorSession: () => true,
     setFeedEntryLevel(entry, level) { entry.lastAppliedLevel = level; },
     muteFeedEntry(entry) { entry.lastAppliedLevel = 0; },
-    applyFeedDucking() {}, attemptPlayAudio: element => element.play(),
+    setPlaybackEntryLevel(entry, level) { if (!entry.gainNode) entry.audio.volume = level; },
+    applyFeedDucking() {},
   };
-  const consume = vm.runInNewContext(`${section('  async function consumeProducerPayload(', '  async function processPendingProducers(')}
-    consumeProducerPayload`, context);
+  const { consume, cleanup } = vm.runInNewContext(`
+    let attemptPlayAudio;
+    ${section('  attemptPlayAudio = (', '  function getMainButtonStorageKey(')}
+    ${section('  function cleanupIncomingStream(', '  function cleanupAllIncomingStreams(')}
+    ${section('  function disconnectPlaybackNodes(', '  function shouldDimFeedEntry(')}
+    ${section('  async function consumeProducerPayload(', '  async function processPendingProducers(')}
+    ({ consume: consumeProducerPayload, cleanup: cleanupIncomingStream })
+  `, context);
   return {
-    events, errors, ctx, audioElements, pendingIncomingConsumeKeys,
+    events, errors, ctx, audioElements, pendingIncomingConsumeKeys, pendingAutoplayAudios,
     acknowledge: () => acknowledgeResume(),
+    setHidden: () => { hidden = true; },
+    rejectFirstPlay: () => rejectFirstPlay(new Error('Old playback was interrupted by a source change')),
+    cleanupTalk: peerId => cleanup(`user-${peerId}`, `user-${peerId}::producer-${peerId}`),
+    consumeTalk: peerId => consume({ peerId, producerId: `producer-${peerId}`, speakerUserId: 4, appData: { type: 'user' } }),
     consume: () => consume({ peerId: 'bridge', producerId: 'bridge-feed', appData: { type: 'feed', id: 7 } }),
   };
 }
@@ -136,6 +175,38 @@ test('unresolved playback after an app switch cannot block producer reconciliati
   assert.deepEqual(h.errors, []);
   assert(h.events.includes('resume-consumer'));
   assert.equal(h.pendingIncomingConsumeKeys.size, 0);
+});
+
+test('a participant takeover reuses the Safari player after the listener backgrounds the page', async () => {
+  const h = receiveHarness({ requirePreviouslyPlayedElement: true });
+  await h.consumeTalk('old-session');
+  const old = [...h.audioElements.values()][0];
+  const oldTrack = old.stream.getAudioTracks()[0];
+  h.setHidden();
+  h.cleanupTalk('old-session');
+  await h.consumeTalk('new-session');
+  const next = [...h.audioElements.values()][0];
+  assert.deepEqual(h.errors, []);
+  assert.equal(next.audio, old.audio);
+  assert.equal(oldTrack.readyState, 'ended');
+  assert.equal(next.audio.srcObject, next.stream);
+  assert.equal(next.audio.muted, false);
+  assert.equal(next.audio.volume, .65);
+  assert.equal(next.audio.paused, false);
+  assert.equal(h.pendingAutoplayAudios.size, 0);
+});
+
+test('a superseded play rejection does not change the reused Safari player’s state', async () => {
+  const h = receiveHarness({ deferFirstPlay: true });
+  await h.consumeTalk('old-session');
+  h.setHidden();
+  h.cleanupTalk('old-session');
+  await h.consumeTalk('new-session');
+  h.rejectFirstPlay();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.errors, []);
+  assert.equal(h.pendingAutoplayAudios.size, 0);
+  assert.equal([...h.audioElements.values()][0].audio.paused, false);
 });
 
 test('foreground feed recovery preserves a feed intentionally stopped by the listener', async () => {

@@ -115,6 +115,7 @@ const config: ExpoConfig = {
     ],
     './plugins/withTalkToMeSplash',
     './plugins/withTalkToMeAndroidIcons',
+    './plugins/withTalkToMeAndroidR8',
   ],
   owner: process.env.TALKTOME_EXPO_OWNER || 'talktomecomm',
   extra: {

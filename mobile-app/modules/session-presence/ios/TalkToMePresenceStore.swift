@@ -1,5 +1,14 @@
 import Foundation
 
+struct TalkToMeTargetAction: Codable, Hashable {
+  var id: String
+  var label: String
+  var locked: Bool
+  var enabled: Bool
+  var talking: Bool? = nil
+  var receiving: Bool? = nil
+}
+
 struct TalkToMePresenceState: Codable, Hashable {
   var connected: Bool
   var title: String
@@ -7,6 +16,9 @@ struct TalkToMePresenceState: Codable, Hashable {
   var audioActive: Bool
   var talking: Bool
   var listening: Bool
+  var targetActions: [TalkToMeTargetAction]? = nil
+  var leftHanded: Bool? = nil
+  var replyReceiving: Bool? = nil
 }
 
 enum TalkToMePresenceStore {
@@ -20,6 +32,7 @@ enum TalkToMePresenceStore {
   static let legacyProcessAliveFileName = "talktome.process.alive"
   static let talkNotification = "io.github.leeo86.talktome.talk" as CFString
   static let disconnectNotification = "io.github.leeo86.talktome.disconnect" as CFString
+  static let targetNotificationPrefix = "io.github.leeo86.talktome.target."
 
   static func writeDisconnected() {
     write(

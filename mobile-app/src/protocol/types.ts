@@ -89,6 +89,7 @@ export type IncomingTalkEntry = {
   targetId: number | string;
   replyTargetType?: 'user' | 'conference' | 'guest';
   replyTargetId?: number | string;
+  canReply?: boolean;
   at?: number;
 };
 

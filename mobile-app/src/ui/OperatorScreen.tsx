@@ -29,6 +29,7 @@ import {
 import { openSessionSheet } from './sessionSheetState';
 import { feedVideoHeight, feedVideoLayers } from './feedVideoLayout';
 import { TargetRow } from './TargetRow';
+import { useIncomingLevelMeters } from './IncomingLevelMeter';
 import { VolumeAdjustmentHUD } from './VolumeAdjustmentHUD';
 import { colors } from './theme';
 import { KeyboardShortcuts } from '../keyboard/KeyboardShortcuts';
@@ -93,6 +94,11 @@ export function OperatorScreen() {
   const visibleVideoKeys = grid.flatMap(row => row.targets)
     .filter(target => target.type === 'feed' && expandedVideos.has(talkTargetIdentity(target)))
     .map(talkTargetIdentity).sort().join(',');
+  const showIncomingLevels = store.operatorAudio.showIncomingLevels;
+  const visibleMeterKeys = showIncomingLevels
+    ? grid.flatMap(row => row.targets).map(talkTargetIdentity).sort().join(',') : '';
+  useIncomingLevelMeters(visibleMeterKeys, showIncomingLevels && store.operatorReady,
+    `${store.activeProfileId}:${store.productionId}`);
 
   useEffect(() => {
     const update = () => session.mediaCoordinator.setVisibleFeedVideos(

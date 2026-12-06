@@ -12,6 +12,7 @@ final class TalkToMeAudioSessionController {
   private let notificationCenter: NotificationCenter
   private var observers: [NSObjectProtocol] = []
   private var activeProfile = "idle"
+  private var sessionInterrupted = false
   private var wantsBackgroundReceiveKeepalive = false
   private var backgroundTask = UIBackgroundTaskIdentifier.invalid
   private var routePreference = TalkToMeAudioRoutePreference()
@@ -22,6 +23,10 @@ final class TalkToMeAudioSessionController {
   private var routeSelectionDeadline: TimeInterval = 0
   private var cuePlayer: AVAudioPlayer?
   var onRouteChange: (() -> Void)?
+  var onHeadsetMuteChange: ((Bool) -> Void)?
+  private var headsetMuteObserver: NSObjectProtocol?
+  private var headsetInputMuted: Bool?
+  private var inputMutedBeforeHeadsetControls = false
 
   init(notificationCenter: NotificationCenter = .default) {
     self.notificationCenter = notificationCenter
@@ -31,8 +36,52 @@ final class TalkToMeAudioSessionController {
   }
 
   deinit {
+    if let headsetMuteObserver {
+      notificationCenter.removeObserver(headsetMuteObserver)
+    }
     for observer in observers {
       notificationCenter.removeObserver(observer)
+    }
+  }
+
+  func syncHeadsetMute(enabled: Bool, muted: Bool) {
+    guard #available(iOS 17.0, *) else { return }
+    let audio = AVAudioApplication.shared
+    let session = AVAudioSession.sharedInstance()
+    let hasBluetoothHeadset = session.currentRoute.outputs.contains {
+      $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE || $0.portType == .bluetoothA2DP
+    }
+
+    guard enabled, session.category == .playAndRecord, hasBluetoothHeadset else {
+      guard let observer = headsetMuteObserver else { return }
+      notificationCenter.removeObserver(observer)
+      headsetMuteObserver = nil
+      headsetInputMuted = nil
+      try? audio.setInputMuted(inputMutedBeforeHeadsetControls)
+      return
+    }
+
+    if headsetMuteObserver == nil {
+      inputMutedBeforeHeadsetControls = audio.isInputMuted
+      headsetMuteObserver = notificationCenter.addObserver(
+        forName: AVAudioApplication.inputMuteStateChangeNotification, object: nil, queue: .main
+      ) { [weak self] notification in
+        guard let self, self.headsetMuteObserver != nil,
+              let muted = notification.userInfo?[AVAudioApplication.muteStateKey] as? Bool,
+              muted == audio.isInputMuted, muted != self.headsetInputMuted else { return }
+        self.headsetInputMuted = muted
+        self.onHeadsetMuteChange?(muted)
+      }
+    }
+    // Record our own updates before setting mute so their notifications don't
+    // become headset commands.
+    headsetInputMuted = muted
+    if audio.isInputMuted != muted {
+      do {
+        try audio.setInputMuted(muted)
+      } catch {
+        headsetInputMuted = audio.isInputMuted
+      }
     }
   }
 
@@ -101,28 +150,14 @@ final class TalkToMeAudioSessionController {
   }
 
   func reactivateForOutgoingTalkCapture() throws {
-    setWebRTCAudioEnabled(false)
-    try configureIntercom(AVAudioSession.sharedInstance())
-    try AVAudioSession.sharedInstance().setActive(true)
-    try applyPreferredRoute(AVAudioSession.sharedInstance())
-    notifyWebRTCActivated()
-    activeProfile = "intercom"
-    Thread.sleep(forTimeInterval: 0.02)
-    setWebRTCAudioEnabled(true)
-    clearNowPlaying()
+    try activate(profile: "intercom")
   }
 
   func startBackgroundKeepalive() throws {
     beginBackgroundTask()
     do {
-      try configureIntercom(AVAudioSession.sharedInstance())
-      try AVAudioSession.sharedInstance().setActive(true)
-      try applyPreferredRoute(AVAudioSession.sharedInstance())
-      notifyWebRTCActivated()
-      setWebRTCAudioEnabled(true)
+      try activate(profile: "keepalive")
       wantsBackgroundReceiveKeepalive = true
-      activeProfile = "keepalive"
-      clearNowPlaying()
     } catch {
       endBackgroundTask()
       throw error
@@ -144,6 +179,7 @@ final class TalkToMeAudioSessionController {
     try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
     notifyWebRTCDeactivated()
     activeProfile = "idle"
+    sessionInterrupted = false
     clearNowPlaying()
   }
 
@@ -214,6 +250,16 @@ final class TalkToMeAudioSessionController {
 
   private func activate(profile: String) throws {
     let session = AVAudioSession.sharedInstance()
+    #if canImport(WebRTC)
+    if activeProfile != "idle", !sessionInterrupted, session.category == .playAndRecord,
+       RTCAudioSession.sharedInstance().isActive {
+      // Disabling manual audio stops and uninitializes the VoiceProcessingIO unit.
+      // Keep the warmed microphone open during foreground/background handoffs.
+      setWebRTCAudioEnabled(true)
+      activeProfile = profile
+      return
+    }
+    #endif
     try configureIntercom(session)
     try session.setActive(true)
     try applyPreferredRoute(session)
@@ -223,6 +269,7 @@ final class TalkToMeAudioSessionController {
     notifyWebRTCActivated()
     setWebRTCAudioEnabled(true)
     activeProfile = profile
+    sessionInterrupted = false
     clearNowPlaying()
   }
 
@@ -444,23 +491,22 @@ final class TalkToMeAudioSessionController {
       try? applyPreferredRoute(session)
       onRouteChange?()
     case AVAudioSession.mediaServicesWereResetNotification, AVAudioSession.interruptionNotification:
+      guard activeProfile != "idle" else { return }
       if notification.name == AVAudioSession.interruptionNotification {
         guard
           let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-          let type = AVAudioSession.InterruptionType(rawValue: rawType),
-          type == .ended
+          let type = AVAudioSession.InterruptionType(rawValue: rawType)
         else {
           return
         }
+        sessionInterrupted = true
+        if type == .began { return }
       }
       if wantsBackgroundReceiveKeepalive {
         beginBackgroundTask()
       }
-      try? configureIntercom(session)
-      try? session.setActive(true)
-      try? applyPreferredRoute(session)
-      notifyWebRTCActivated()
-      setWebRTCAudioEnabled(true)
+      sessionInterrupted = true
+      try? activate(profile: activeProfile)
       onRouteChange?()
     default:
       break

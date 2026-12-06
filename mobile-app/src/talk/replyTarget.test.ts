@@ -102,6 +102,26 @@ describe('resolveReplyTalkTarget', () => {
     ).toEqual(traktor);
   });
 
+  it('does not replace a valid reply with a listen-only conference', () => {
+    const incoming: IncomingTalkState = {
+      addressedNow: [],
+      replyTarget: { targetType: 'conference', targetId: 2 },
+    };
+    const targets = [{ ...traktor, canTalk: false }, beni];
+    expect(resolveReplyTalkTarget({ incoming, targets, peers: [], lastReply: beni })).toEqual(beni);
+    expect(resolveReplyTalkTarget({ incoming, targets, peers: [], lastReply: traktor, fallback: beni })).toBeNull();
+  });
+
+  it('honors server reply restrictions even when the conference is absent from the target list', () => {
+    const entry = { targetType: 'conference', targetId: 2, fromName: 'Traktor' } as const;
+    const incoming: IncomingTalkState = {
+      addressedNow: [entry],
+      replyTarget: { ...entry, canReply: false },
+    };
+    expect(resolveReplyTalkTarget({ incoming, targets: [beni], peers: [], lastReply: traktor, fallback: beni }))
+      .toBeNull();
+  });
+
   it('highlights the speaker row for a direct incoming talk', () => {
     expect(
       incomingHighlightsTarget(

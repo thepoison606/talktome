@@ -24,6 +24,10 @@ The app includes:
   holds. Command/Ctrl/Alt combinations remain available to the operating system.
   Installing this feature requires a native app rebuild.
 - Live speaker names on conference cards, including listen-only conferences.
+- Optional incoming level meters on user, conference and feed cards. Enable
+  **Layout → Incoming level meters** in the session settings.
+  The meters use native WebRTC receive statistics, so playback gain and feed
+  dimming affect the displayed levels.
 - Automatic reconnect with cancellation of superseded connection attempts.
 - Admin Status diagnostics: installed app version/build, active audio output, battery
   percentage/charging state, network type, and WebRTC RTT/audio packet loss. Diagnostics
@@ -33,6 +37,9 @@ The app includes:
   iOS owns the selected output; saved choices from the former app menu are ignored.
 - BLE push-to-talk accessories, including PTT-Z01 and Herda HB980-Plus profiles.
 - iOS Live Activities, widgets and shortcuts; Android session widget.
+  On iOS, **Layout → Live Activity targets** adds up to two talk buttons
+  alongside Reply and Disconnect on the Lock Screen and expanded Dynamic Island.
+  The selection is saved per profile and production. Tap a target to lock or stop Talk.
 - Apple Watch talk remote; audio stays on the iPhone. Under Accessories → Watch targets,
   choose Reply and/or fixed talk targets per profile and production. One chosen target
   fills the Watch screen; two targets use fixed upper/lower buttons, and more use a list.
