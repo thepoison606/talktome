@@ -48,7 +48,7 @@ jobs:
           cache-dependency-path: mobile-app/package-lock.json
       - run: npm ci
       - name: Generate the Xcode project
-        run: npx expo prebuild --platform ios --non-interactive --no-install
+        run: npx expo prebuild --platform ios --no-install
       - name: Install CocoaPods dependencies
         working-directory: mobile-app/ios
         run: pod install
@@ -85,7 +85,7 @@ jobs:
           java-version: '17'
       - run: npm ci
       - name: Generate the Android project
-        run: npx expo prebuild --platform android --non-interactive --no-install
+        run: npx expo prebuild --platform android --no-install
       - uses: github/codeql-action/init@v4
         with:
           languages: java-kotlin
