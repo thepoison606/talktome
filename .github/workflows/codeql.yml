@@ -35,7 +35,7 @@ jobs:
   swift:
     name: Analyze (swift)
     runs-on: macos-26
-    timeout-minutes: 50
+    timeout-minutes: 90
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     defaults:
