@@ -34,8 +34,10 @@ jobs:
 
   swift:
     name: Analyze (swift)
-    runs-on: macos-15
+    runs-on: xcode-27
     timeout-minutes: 50
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     defaults:
       run:
         working-directory: mobile-app
