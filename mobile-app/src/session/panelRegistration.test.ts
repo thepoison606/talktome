@@ -4,15 +4,16 @@ import { HTTP_REQUEST_TIMEOUT_MS } from '../auth/http';
 import type { MediaEngine } from '../media/engine';
 import type { OperatorIdentity, Production } from '../protocol';
 import { PANEL_AUDIO_DEFAULTS } from '../protocol/remotePanel';
+import { hydrateTlsPins, rememberTlsPin } from '../servers/tlsTrust';
 import { SignalingConnectCancelledError } from '../signaling/client';
 import { SessionController } from './sessionController';
 import { initialState, useSessionStore } from './state';
 import { loginSessionForProfile, saveLoginSessionForProfile, savePasswordForProfile } from './remembered';
 
-const mocks = vi.hoisted(() => ({ registration: {} as Record<string, unknown>, entered: vi.fn(), connect: vi.fn<() => Promise<string>>(), order: [] as string[], probe: vi.fn(), setPins: vi.fn(), secrets: new Map<string, string>() }));
+const mocks = vi.hoisted(() => ({ registration: {} as Record<string, unknown>, entered: vi.fn(), connect: vi.fn<() => Promise<string>>(), order: [] as string[], probe: vi.fn(), isSystemTrusted: vi.fn(), setPins: vi.fn(), secrets: new Map<string, string>() }));
 vi.mock('react-native', () => ({ AppState: { currentState: 'active' }, Platform: { OS: 'android' } }));
 vi.mock('expo-modules-core', () => ({ requireNativeModule: (name: string) => {
-  if (name === 'TalkToMeCertTrust') return { probe: mocks.probe, setPins: mocks.setPins };
+  if (name === 'TalkToMeCertTrust') return { probe: mocks.probe, isSystemTrusted: mocks.isSystemTrusted, setPins: mocks.setPins };
   throw new Error('No device');
 } }));
 vi.mock('expo-secure-store', () => ({
@@ -52,11 +53,12 @@ vi.mock('../signaling/client', async importOriginal => ({ ...await importOrigina
 } }));
 
 const controllers: SessionController[] = [];
-beforeEach(() => {
+beforeEach(async () => {
   mocks.secrets.clear();
+  await hydrateTlsPins();
   mocks.entered.mockClear(); mocks.order = [];
   mocks.connect.mockReset().mockResolvedValue('new-socket');
-  mocks.probe.mockReset(); mocks.setPins.mockClear();
+  mocks.probe.mockReset(); mocks.isSystemTrusted.mockReset().mockResolvedValue(false); mocks.setPins.mockClear();
   useSessionStore.setState({ ...initialState, serverAddress: 'https://example.test', activeProfileId: 'profile', productionId: 7, productionName: 'Studio', productions: [{ id: 7, name: 'Studio' }, { id: 8, name: 'Field' }] });
   mocks.registration = { ok: true, productionId: 8, productions: [{ id: 7, name: 'Studio' }, { id: 8, name: 'Field' }], panelSettings: { revision: 2, storage: { 'activeProduction:1': '8' } }, userAudioSettings: PANEL_AUDIO_DEFAULTS };
 });
@@ -74,6 +76,51 @@ function fixture({ serverDefaults = false } = {}) {
 }
 
 describe('panel registration in the native session', () => {
+  it('removes only the saved exception for a system-trusted host before using an existing profile', async () => {
+    const { c } = fixture();
+    const profile = {
+      id: 'renewed', serverAddress: 'https://renewed.test:8443', username: 'Guest', rememberPassword: false,
+      guest: { guestId: 'g-1', guestProfileUserId: 1, name: 'Guest' },
+    };
+    const otherPin = { hostname: 'other.test', sha256: '22'.repeat(32) };
+    await rememberTlsPin(otherPin);
+    await rememberTlsPin({ hostname: 'renewed.test', sha256: '11'.repeat(32) });
+    useSessionStore.setState({ profiles: [profile] });
+    mocks.isSystemTrusted.mockResolvedValue(true);
+    const fetchImpl = vi.fn<typeof fetch>(async url => {
+      if (String(url).endsWith('/api/v1/health')) return new Response(JSON.stringify({ ok: true }));
+      return new Response(null, { status: 401 });
+    });
+    vi.stubGlobal('fetch', fetchImpl);
+    try {
+      await c.connectProfile(profile.id);
+      expect(mocks.isSystemTrusted).toHaveBeenCalledWith(profile.serverAddress);
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      expect(mocks.setPins).toHaveBeenLastCalledWith([otherPin]);
+      expect(mocks.setPins.mock.invocationCallOrder.at(-1)).toBeLessThan(fetchImpl.mock.invocationCallOrder[0]!);
+      expect(await hydrateTlsPins()).toEqual([otherPin]);
+      expect(useSessionStore.getState().pendingCertificate).toBeNull();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('keeps the previous exception when a changed certificate fails system trust', async () => {
+    const { c } = fixture();
+    const login = { serverAddress: 'https://local.test', displayName: 'Guest' };
+    const pin = { hostname: 'local.test', sha256: '11'.repeat(32) };
+    await rememberTlsPin(pin);
+    mocks.setPins.mockClear();
+    mocks.probe.mockResolvedValue({ hostname: pin.hostname, sha256: '22'.repeat(32) });
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(new Error('TLS certificate is not trusted'));
+    vi.stubGlobal('fetch', fetchImpl);
+    try {
+      await expect(c.loginGuest(login)).rejects.toBeInstanceOf(TlsUntrustedError);
+      expect(useSessionStore.getState().pendingCertificate?.sha256).toBe('22'.repeat(32));
+      expect(mocks.setPins).not.toHaveBeenCalled();
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(await hydrateTlsPins()).toEqual([pin]);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('offers the fingerprint after a TLS failure and pins it only after consent', async () => {
     const { c } = fixture();
     const login = { serverAddress: 'https://192.168.1.5:8443', username: 'Me', password: 'test', rememberPassword: false };
@@ -91,6 +138,33 @@ describe('panel registration in the native session', () => {
       await c.acceptCertificateAndRetry();
       expect(mocks.setPins).toHaveBeenCalledWith(expect.arrayContaining([probe]));
       expect(retry).toHaveBeenCalledWith(login);
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it.each([
+    'fetch failed: UnexpectedException: A TLS error caused the secure connection to fail. (at ExpoModulesCore/Promise.swift:56)',
+    'Network request failed',
+    'fetch failed: UnexpectedException: java.security.cert.CertificateExpiredException',
+  ])('shows a renewal message on the profile screen for %s', async (message) => {
+    const { c } = fixture();
+    const profile = {
+      id: 'expired', serverAddress: 'https://expired.test', username: 'Guest', rememberPassword: false,
+      guest: { guestId: 'g-1', guestProfileUserId: 1, name: 'Guest' },
+    };
+    useSessionStore.setState({ profiles: [profile] });
+    mocks.probe.mockResolvedValue({ hostname: 'expired.test', sha256: 'ab'.repeat(32), expired: 'true' });
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(new Error(message));
+    vi.stubGlobal('fetch', fetchImpl);
+    try {
+      await c.connectProfile(profile.id);
+      expect(useSessionStore.getState()).toMatchObject({
+        addingProfile: false,
+        status: 'idle',
+        error: 'The server’s HTTPS certificate has expired. Ask the server administrator to renew it.',
+        pendingCertificate: null,
+      });
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(mocks.setPins).not.toHaveBeenCalled();
     } finally { vi.unstubAllGlobals(); }
   });
 
