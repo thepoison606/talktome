@@ -93,6 +93,14 @@ test('comm cam audio follows the configured output', () => {
   assert.deepEqual([onA(config({ camAudio: 'b' })), onB(config({ camAudio: 'b' }))], [false, true]);
   assert.deepEqual([onA(config({ camAudio: 'both' })), onB(config({ camAudio: 'both' }))], [true, true]);
   assert.equal(onA(config({ camFeedId: null })), false, 'no comm cam feed, no comm cam audio');
+  const mic = config({ camAudio: 'mic' });
+  const micLive = intents => computeCommentaryRouting(mic, run(mic, intents)).camAudioLive;
+  assert.equal(micLive([]), true, 'permanent mic is live while off air');
+  assert.equal(micLive([{ type: 'intercom', targets: [REGIE] }]), true, 'and during intercom talk');
+  assert.equal(micLive([{ type: 'toggle', output: 'b' }]), true, 'and with any On Air output');
+  assert.equal(micLive([{ type: 'cough', active: true }]), false, 'cough mutes it');
+  assert.deepEqual(validateCommentaryConfig(config({ camAudio: 'mic', onAirBTarget: null }),
+    { feeds: [{ id: 1, videoAllowed: true }, { id: 2, videoAllowed: true }] }), [], 'permanent mic needs no On Air B');
   const cfg = config({ camAudio: 'both' });
   const muted = run(cfg, [{ type: 'toggle', output: 'a' }, { type: 'cough', active: true }]);
   assert.equal(computeCommentaryRouting(cfg, muted).camAudioLive, false, 'cough mutes comm cam audio');

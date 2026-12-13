@@ -8,7 +8,9 @@
 // remote panel and Companion all follow the same rules. Everything here is pure.
 
 const OUTPUTS = Object.freeze(['a', 'b']);
-const CAM_AUDIO_MODES = Object.freeze(['a', 'b', 'both']);
+// Comm cam audio: follows On Air A, On Air B, either of them ('both'), or the
+// mic permanently ('mic', muted only by Cough).
+const CAM_AUDIO_MODES = Object.freeze(['a', 'b', 'both', 'mic']);
 const TARGET_TYPES = Object.freeze(['user', 'conference']);
 const LABEL_MAX = 24;
 
@@ -71,7 +73,7 @@ function validateCommentaryConfig(config, { feeds = [], allowedTargets = null } 
   checkFeed(config.pictureFeedId, 'Picture');
   checkFeed(config.camFeedId, 'Comm cam');
   if (!config.outputs.a.target) errors.push('On Air A needs a target');
-  if (config.camAudio !== 'a' && config.camFeedId != null && !config.outputs.b.target) {
+  if ((config.camAudio === 'b' || config.camAudio === 'both') && config.camFeedId != null && !config.outputs.b.target) {
     errors.push('Comm cam audio uses On Air B, but On Air B has no target');
   }
   if (Array.isArray(allowedTargets)) {
@@ -141,8 +143,9 @@ function computeCommentaryRouting(config, state) {
   const talkTargets = intercomActive
     ? state.intercomTargets.map(t => ({ ...t }))
     : live ? [{ ...config.outputs[live].target }] : [];
-  const camAudioLive = Boolean(live && config.camFeedId != null
-    && (config.camAudio === 'both' || config.camAudio === live));
+  const camAudioLive = Boolean(config.camFeedId != null && (config.camAudio === 'mic'
+    ? !state.cough
+    : live && (config.camAudio === 'both' || config.camAudio === live)));
   return {
     selected,
     live,

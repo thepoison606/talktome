@@ -26,6 +26,7 @@ test('saved config is read from the user row', () => {
   assert.equal(config.onAirATarget, 'user:3');
   assert.equal(config.onAirBTarget, null);
   assert.equal(savedConfig({ commentary_cam_audio: 'x' }).camAudio, 'a');
+  assert.equal(savedConfig({ commentary_cam_audio: 'mic' }).camAudio, 'mic');
 });
 
 test('render escapes names, lists only video feeds and locks the switch for bridge users', () => {

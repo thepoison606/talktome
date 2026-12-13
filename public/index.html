@@ -2518,6 +2518,7 @@
         flex: 1 1 auto;
         min-height: 8rem;
         container-type: size;
+        overflow: hidden;
         display: flex;
         /* Width-limited (phone): spare height goes above the picture, so the
            picture, buttons and targets stay together. */
@@ -2529,7 +2530,13 @@
         --comm-cam-space: 0px;
         position: relative;
         flex: none;
+        /* Fallback for browsers without container units, then the exact fit. */
+        width: min(calc(100% - var(--comm-cam-space)), calc((100vh - 16rem) * 16 / 9));
         width: min(calc(100cqw - var(--comm-cam-space)), calc(100cqh * 16 / 9));
+        /* Never taller or wider than the area: the video then letterboxes
+           (object-fit: contain) instead of being cut off. */
+        max-width: 100%;
+        max-height: 100%;
         aspect-ratio: 16 / 9;
         margin: 0;
         background: #000;

@@ -5,7 +5,7 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
-  const CAM_AUDIO_OPTIONS = [['a', 'On Air A'], ['b', 'On Air B'], ['both', 'Both']];
+  const CAM_AUDIO_OPTIONS = [['a', 'On Air A'], ['b', 'On Air B'], ['both', 'Both On Air (A or B)'], ['mic', 'Permanent mic']];
   const esc = value => String(value ?? '').replace(/[&<>"']/g, ch => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 
@@ -25,7 +25,7 @@
       enabled: Boolean(Number(user.commentary_enabled)),
       pictureFeedId: user.commentary_picture_feed_id ?? null,
       camFeedId: user.commentary_cam_feed_id ?? null,
-      camAudio: ['a', 'b', 'both'].includes(user.commentary_cam_audio) ? user.commentary_cam_audio : 'a',
+      camAudio: ['a', 'b', 'both', 'mic'].includes(user.commentary_cam_audio) ? user.commentary_cam_audio : 'a',
       onAirATarget: parseTarget(user.commentary_onair_a_target),
       onAirALabel: user.commentary_onair_a_label || '',
       onAirBTarget: parseTarget(user.commentary_onair_b_target),
@@ -171,7 +171,7 @@
     if (payload.enabled) {
       if (!payload.onAirATarget) throw new Error('Choose an On Air A target');
       if (camEnabled && payload.camFeedId == null) throw new Error('Choose a comm cam feed, or turn the comm cam off');
-      if (payload.camFeedId != null && payload.camAudio !== 'a' && !payload.onAirBTarget) {
+      if (payload.camFeedId != null && (payload.camAudio === 'b' || payload.camAudio === 'both') && !payload.onAirBTarget) {
         throw new Error('Comm cam audio uses On Air B: choose an On Air B target');
       }
     }
