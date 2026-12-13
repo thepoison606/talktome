@@ -2575,11 +2575,13 @@
         gap: 4px;
         width: clamp(140px, 22cqw, 380px);
       }
-      .commentary-picture-area:has(> .commentary-cam:not([hidden]):not(.no-camera)) .commentary-picture {
+      .commentary-picture-area:has(> .commentary-cam:not([hidden]):not(.no-camera):not(:has(> video[hidden]))) .commentary-picture {
         --comm-cam-space: calc(clamp(140px, 22cqw, 380px) + 0.5rem);
       }
+      /* Only while the camera actually sends (the preview is shown). */
       .commentary-cam[hidden],
-      .commentary-cam.no-camera { display: none; }
+      .commentary-cam.no-camera,
+      .commentary-cam:has(> video[hidden]) { display: none; }
       .commentary-cam video {
         width: 100%;
         aspect-ratio: 16 / 9;
@@ -2594,7 +2596,7 @@
          (A media query: the area cannot query its own container size.) */
       @media (max-width: 640px) {
         .commentary-picture-area { flex-direction: column; align-items: center; justify-content: flex-end; }
-        .commentary-picture-area:has(> .commentary-cam:not([hidden]):not(.no-camera)) .commentary-picture {
+        .commentary-picture-area:has(> .commentary-cam:not([hidden]):not(.no-camera):not(:has(> video[hidden]))) .commentary-picture {
           --comm-cam-space: 0px;
           width: min(100cqw, calc((100cqh - 28cqw - 3rem) * 16 / 9));
         }

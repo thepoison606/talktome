@@ -94,9 +94,12 @@
                 <label for="commentary-picture-feed-${id}">Picture feed</label>
                 ${renderFeedSelect(`commentary-picture-feed-${id}`, feeds, config.pictureFeedId, assignedFeedIds)}
               </div>
-              <div class="field-group">
-                <label for="commentary-cam-feed-${id}">Comm cam → feed</label>
-                ${renderFeedSelect(`commentary-cam-feed-${id}`, feeds, config.camFeedId, null)}
+              <div class="field-group commentary-latch-field">
+                <label class="admin-switch" for="commentary-allow-latch-${id}">
+                  <input type="checkbox" id="commentary-allow-latch-${id}" role="switch" ${config.allowLatch ? 'checked' : ''}>
+                  <span class="admin-switch__track" aria-hidden="true"></span>
+                  <span>Allow latching intercom targets</span>
+                </label>
               </div>
             </div>
             <div class="bridge-channel-row commentary-row">
@@ -119,17 +122,19 @@
                 <input id="commentary-onair-b-label-${id}" type="text" maxlength="24" placeholder="On Air B" value="${esc(config.onAirBLabel)}">
               </div>
             </div>
-            <div class="bridge-channel-row commentary-row">
+            <label class="admin-switch" for="commentary-cam-enabled-${id}">
+              <input type="checkbox" id="commentary-cam-enabled-${id}" role="switch" ${config.camFeedId != null ? 'checked' : ''}>
+              <span class="admin-switch__track" aria-hidden="true"></span>
+              <span>Comm cam (send the commentator's camera as a feed)</span>
+            </label>
+            <div class="bridge-channel-row commentary-row" id="commentary-cam-fields-${id}" ${config.camFeedId != null ? '' : 'hidden'}>
+              <div class="field-group">
+                <label for="commentary-cam-feed-${id}">Comm cam → feed</label>
+                ${renderFeedSelect(`commentary-cam-feed-${id}`, feeds, config.camFeedId, null)}
+              </div>
               <div class="field-group">
                 <label for="commentary-cam-audio-${id}">Comm cam audio</label>
                 <select id="commentary-cam-audio-${id}">${camAudio}</select>
-              </div>
-              <div class="field-group commentary-latch-field">
-                <label class="admin-switch" for="commentary-allow-latch-${id}">
-                  <input type="checkbox" id="commentary-allow-latch-${id}" role="switch" ${config.allowLatch ? 'checked' : ''}>
-                  <span class="admin-switch__track" aria-hidden="true"></span>
-                  <span>Allow latching intercom targets</span>
-                </label>
               </div>
             </div>
             <p class="commentary-hint">Feeds need "Allow feed video". The picture feed must also be assigned to this user. Intercom talk always mutes On Air. Voice trigger is not available for commentary positions.</p>
@@ -151,10 +156,11 @@
   function read(form, userId) {
     const el = name => form.querySelector(`#commentary-${name}-${userId}`);
     const feed = name => (el(name)?.value ? Number(el(name).value) : null);
+    const camEnabled = Boolean(el('cam-enabled')?.checked);
     const payload = {
       enabled: Boolean(el('enabled')?.checked),
       pictureFeedId: feed('picture-feed'),
-      camFeedId: feed('cam-feed'),
+      camFeedId: camEnabled ? feed('cam-feed') : null,
       camAudio: el('cam-audio')?.value || 'a',
       onAirATarget: toTarget(el('onair-a-target')?.value),
       onAirALabel: String(el('onair-a-label')?.value || '').trim(),
@@ -164,6 +170,7 @@
     };
     if (payload.enabled) {
       if (!payload.onAirATarget) throw new Error('Choose an On Air A target');
+      if (camEnabled && payload.camFeedId == null) throw new Error('Choose a comm cam feed, or turn the comm cam off');
       if (payload.camFeedId != null && payload.camAudio !== 'a' && !payload.onAirBTarget) {
         throw new Error('Comm cam audio uses On Air B: choose an On Air B target');
       }

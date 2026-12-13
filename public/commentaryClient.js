@@ -88,7 +88,7 @@
     // Moves the feed banner's camera controls into the stage (and back).
     function borrowCameraControls(active) {
       if (active && !moved.length) {
-        for (const id of ['feed-video-preview', 'feed-video-status']) {
+        for (const id of ['feed-video-preview']) {
           const node = doc.getElementById(id);
           if (!node) continue;
           moved.push({ node, parent: node.parentNode, next: node.nextSibling });

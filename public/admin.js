@@ -1200,6 +1200,11 @@ function initializeCommentaryForms() {
     };
     enabledToggle?.addEventListener('change', syncExclusive);
     bridgeToggle?.addEventListener('change', syncExclusive);
+    const camToggle = document.getElementById(`commentary-cam-enabled-${id}`);
+    camToggle?.addEventListener('change', () => {
+      const fields = document.getElementById(`commentary-cam-fields-${id}`);
+      if (fields) fields.hidden = !camToggle.checked;
+    });
     syncExclusive();
 
     const identity = `commentary-${id}`;

@@ -41,7 +41,7 @@ test('render escapes names, lists only video feeds and locks the switch for brid
 
 test('read builds the API payload and validates On Air targets', () => {
   const values = {
-    'commentary-enabled-2': { checked: true }, 'commentary-picture-feed-2': { value: '10' }, 'commentary-cam-feed-2': { value: '11' },
+    'commentary-enabled-2': { checked: true }, 'commentary-picture-feed-2': { value: '10' }, 'commentary-cam-enabled-2': { checked: true }, 'commentary-cam-feed-2': { value: '11' },
     'commentary-cam-audio-2': { value: 'a' }, 'commentary-onair-a-target-2': { value: 'user:3' }, 'commentary-onair-a-label-2': { value: ' SRF 1 ' },
     'commentary-onair-b-target-2': { value: '' }, 'commentary-onair-b-label-2': { value: '' }, 'commentary-allow-latch-2': { checked: false },
   };
@@ -51,6 +51,8 @@ test('read builds the API payload and validates On Air targets', () => {
   assert.equal(catalogPatch(payload).commentary_onair_a_target, '{"type":"user","id":3}');
   assert.throws(() => read(form({ ...values, 'commentary-onair-a-target-2': { value: '' } }), 2), /On Air A/);
   assert.throws(() => read(form({ ...values, 'commentary-cam-audio-2': { value: 'both' } }), 2), /On Air B/);
+  assert.equal(read(form({ ...values, 'commentary-cam-enabled-2': { checked: false } }), 2).camFeedId, null, 'comm cam off sends no feed');
+  assert.throws(() => read(form({ ...values, 'commentary-cam-feed-2': { value: '' } }), 2), /comm cam feed/);
   assert.equal(read(form({ ...values, 'commentary-enabled-2': { checked: false }, 'commentary-onair-a-target-2': { value: '' } }), 2).enabled, false,
     'turning it off needs no targets');
 });
