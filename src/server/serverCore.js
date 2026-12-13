@@ -6942,6 +6942,9 @@ app.put('/users/:id/commentary', requireAdmin, (req, res) => {
     if (errors.length) return res.status(400).json({ error: errors.join('. '), errors });
     updateUserCommentary(userId, req.body || {});
     refreshCommentaryForUser(userId);
+    // The picture feed is a managed target: show it and route its media.
+    notifyTargetChange(userId);
+    reconcileAllProducerRecipients();
     scheduleAdminStatusBroadcast("commentary-updated");
     res.sendStatus(204);
   } catch (err) {

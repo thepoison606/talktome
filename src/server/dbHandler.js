@@ -937,6 +937,10 @@ function getProductionTargets(userId, productionId) {
       ? isUserInProduction(target.targetId, productionId)
       : Boolean(db.prepare('SELECT 1 FROM production_conferences WHERE production_id = ? AND conference_id = ?')
         .get(Number(productionId), target.targetId))) : [];
+  if (isUserInProduction(userId, productionId)) {
+    managed.push(...getConfiguredCommentaryTargetsForUser(userId)
+      .filter(target => Boolean(productionHasFeedStmt.get(Number(productionId), target.targetId))));
+  }
   const colors = new Map(db.prepare(`
     SELECT target_type, target_id, color FROM production_target_colors
     WHERE production_id = ? AND user_id = ?
@@ -1030,6 +1034,23 @@ function getConfiguredBridgeTargetsForUser(userId) {
   });
 }
 
+// The picture feed of a commentary position is a managed target, like the
+// targets of a Bridge trigger: it is shown for the user without a manual
+// assignment (grey in the matrix). The feed must still be in the production.
+function getConfiguredCommentaryTargetsForUser(userId) {
+  const row = db.prepare(`
+    SELECT c.picture_feed_id AS feedId, f.name AS name
+    FROM user_commentary c
+    JOIN users u ON u.id = c.user_id
+    JOIN feeds f ON f.id = c.picture_feed_id
+    WHERE c.user_id = ? AND c.enabled = 1 AND u.is_superadmin = 0 AND u.is_guest_profile = 0
+  `).get(Number(userId));
+  return row ? [{ targetType: 'feed', targetId: Number(row.feedId), name: row.name, canTalk: false,
+    bridgeManaged: true, commentaryManaged: true }] : [];
+}
+
+const productionHasFeedStmt = db.prepare('SELECT 1 FROM production_feeds WHERE production_id = ? AND feed_id = ?');
+
 function mergeBridgeTargets(manual, managed) {
   const result = new Map(manual.map(target => [`${target.targetType}:${target.targetId}`, target]));
   for (const target of managed) {
@@ -1041,12 +1062,17 @@ function mergeBridgeTargets(manual, managed) {
 
 function getBridgePanelTargetsForUser(userId) {
   const manual = getProductionsForUser(userId).flatMap(production => getProductionTargets(userId, production.id));
-  return mergeBridgeTargets(manual, getConfiguredBridgeTargetsForUser(userId));
+  return mergeBridgeTargets(manual, [...getConfiguredBridgeTargetsForUser(userId), ...getConfiguredCommentaryTargetsForUser(userId)]);
 }
 
 function assertBridgeTargetEditable(userId, targetType, targetId) {
   if (getConfiguredBridgeTargetsForUser(userId).some(target => target.targetType === targetType && target.targetId === Number(targetId))) {
     const error = new Error('Configured by Bridge; change this target in the user’s Bridge configuration');
+    error.statusCode = 409;
+    throw error;
+  }
+  if (getConfiguredCommentaryTargetsForUser(userId).some(target => target.targetType === targetType && target.targetId === Number(targetId))) {
+    const error = new Error('Configured by the commentary position; change the picture feed in the user’s commentary settings');
     error.statusCode = 409;
     throw error;
   }
@@ -2443,11 +2469,13 @@ const updateUserTargetOrder = db.transaction((userId, items) => {
 });
 
 function getFeedIdsForUser(userId) {
-  return db.prepare('SELECT feed_id FROM user_feed_targets WHERE user_id = ?').all(userId).map(row => row.feed_id);
+  const ids = db.prepare('SELECT feed_id FROM user_feed_targets WHERE user_id = ?').all(userId).map(row => row.feed_id);
+  const managed = getConfiguredCommentaryTargetsForUser(userId).map(target => target.targetId);
+  return [...new Set([...ids, ...managed])];
 }
 
 function getProductionFeedIdsForUser(userId, productionId) {
-  return db.prepare(`
+  const ids = db.prepare(`
     SELECT target.target_id AS feed_id
     FROM production_user_targets target
     JOIN production_feeds available
@@ -2458,6 +2486,12 @@ function getProductionFeedIdsForUser(userId, productionId) {
       AND target.target_type = 'feed'
     ORDER BY target.target_id
   `).all(Number(productionId), Number(userId)).map((row) => row.feed_id);
+  const managed = isUserInProduction(userId, productionId)
+    ? getConfiguredCommentaryTargetsForUser(userId)
+      .filter(target => Boolean(productionHasFeedStmt.get(Number(productionId), target.targetId)))
+      .map(target => target.targetId)
+    : [];
+  return [...new Set([...ids, ...managed])].sort((a, b) => a - b);
 }
 
 function getUsersForFeed(feedId) {

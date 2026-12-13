@@ -2478,6 +2478,7 @@ function productionTargetKey(targetType, targetId) {
 }
 
 function isBridgeManagedMatrixTarget(user, targetType, targetId) {
+  if (isCommentaryManagedMatrixTarget(user, targetType, targetId)) return true;
   return Boolean(user?.bridge_enabled && ['audio-level', 'always-on'].includes(user.bridge_trigger_mode)
     && bridgeTalkTrigger.targets(user.bridge_trigger_targets,
     user.bridge_trigger_target_type && user.bridge_trigger_target_id
@@ -2485,8 +2486,15 @@ function isBridgeManagedMatrixTarget(user, targetType, targetId) {
     .some(target => target.type === targetType && Number(target.id) === Number(targetId)));
 }
 
-function bridgeManagedMatrixHint(label) {
-  return `${label} — Configured by Bridge. Click to open Bridge configuration.`;
+function bridgeManagedMatrixHint(label, kind = 'bridge') {
+  return kind === 'commentary'
+    ? `${label} — Picture feed of the commentary position. Click to open the user.`
+    : `${label} — Configured by Bridge. Click to open Bridge configuration.`;
+}
+
+function isCommentaryManagedMatrixTarget(user, targetType, targetId) {
+  return Boolean(targetType === 'feed' && Number(user?.commentary_enabled)
+    && user.commentary_picture_feed_id != null && Number(user.commentary_picture_feed_id) === Number(targetId));
 }
 
 async function openMatrixBridgeConfiguration(toggle, forcedEnabled = null) {
@@ -2701,8 +2709,8 @@ function renderProductionTargetMatrix(payload) {
             data-user-id="${user.id}" data-target-type="${escapeHtml(column.targetType)}" data-target-id="${column.id}"
             data-label="${escapeHtml(label)}"
             data-bridge-managed="${managed}" data-state="${state}" ${column.targetType === 'conference' ? 'data-matrix-multistate="true"' : ''}
-            aria-label="${escapeHtml(managed ? bridgeManagedMatrixHint(label) : column.targetType === 'conference' ? conferenceTitle : label)}"
-            title="${escapeHtml(managed ? bridgeManagedMatrixHint(label) : column.targetType === 'conference' ? conferenceTitle : label)}"
+            aria-label="${escapeHtml(managed ? bridgeManagedMatrixHint(label, assignment?.commentaryManaged ? 'commentary' : 'bridge') : column.targetType === 'conference' ? conferenceTitle : label)}"
+            title="${escapeHtml(managed ? bridgeManagedMatrixHint(label, assignment?.commentaryManaged ? 'commentary' : 'bridge') : column.targetType === 'conference' ? conferenceTitle : label)}"
             aria-pressed="${state === 'talk' ? 'true' : state === 'listen-only' ? 'mixed' : 'false'}"></button>
         </td>
       `;
@@ -3097,9 +3105,9 @@ function renderTargetMatrix(users, conferences, feeds) {
             data-target-type="${escapeHtml(column.targetType)}"
             data-target-id="${column.id}"
             data-bridge-managed="${managed}"
-            aria-label="${escapeHtml(managed ? bridgeManagedMatrixHint(label) : label)}"
+            aria-label="${escapeHtml(managed ? bridgeManagedMatrixHint(label, isCommentaryManagedMatrixTarget(user, column.targetType, column.id) ? 'commentary' : 'bridge') : label)}"
             aria-pressed="${checked ? 'true' : 'false'}"
-            title="${escapeHtml(managed ? bridgeManagedMatrixHint(label) : column.targetType === 'conference' ? `${label} (also controls conference membership)` : label)}"
+            title="${escapeHtml(managed ? bridgeManagedMatrixHint(label, isCommentaryManagedMatrixTarget(user, column.targetType, column.id) ? 'commentary' : 'bridge') : column.targetType === 'conference' ? `${label} (also controls conference membership)` : label)}"
           ></button>
         </td>
       `;
