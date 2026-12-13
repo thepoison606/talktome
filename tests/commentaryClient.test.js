@@ -89,7 +89,10 @@ test('buttons send intents and render the server state', () => {
   view.setState(state({ selected: 'a', mutedBy: 'intercom' }));
   assert(!a.classList.contains('live'));
   assert(picture.classList.contains('held'));
-  assert.equal(picture.children[0].textContent, 'SRF 1 muted · intercom');
+  assert.equal(picture.children[0].textContent, 'SRF 1 muted · intercom', 'state announced for screen readers');
+  assert.equal(a.children[0].textContent, 'SRF 1', 'custom name is the button text');
+  assert.equal(a.children.length, 1, 'no small text');
+  assert.equal(cough.children.length, 1);
 });
 
 test('no comm cam feed: camera controls stay in the feed banner and nothing is published', () => {

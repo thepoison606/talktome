@@ -18,7 +18,7 @@
     let config = null;
     let state = null;
     let built = false;
-    let area, picture, tally, camBox, buttons = {}, pinnedKey = null;
+    let area, picture, status, camBox, buttons = {}, pinnedKey = null;
     const moved = []; // camera controls borrowed from the feed banner
 
     function el(tag, className, text) {
@@ -33,12 +33,13 @@
       built = true;
       picture = el('div', 'commentary-picture');
       picture.id = 'commentary-picture';
-      tally = el('span', 'commentary-tally', 'OFF AIR');
-      tally.id = 'commentary-tally';
-      tally.setAttribute('role', 'status');
+      // No overlay on the picture; the state is announced for screen readers only.
+      status = el('span', 'commentary-status', 'OFF AIR');
+      status.id = 'commentary-status';
+      status.setAttribute('role', 'status');
       camBox = el('div', 'commentary-cam');
       camBox.id = 'commentary-cam';
-      picture.append(tally);
+      picture.append(status);
       // The area takes all free height; the picture is the largest 16:9 box
       // that fits next to the comm cam column, so they never overlap.
       area = el('div', 'commentary-picture-area');
@@ -50,7 +51,7 @@
         button.id = `commentary-onair-${output}`;
         button.dataset.output = output;
         button.setAttribute('aria-pressed', 'false');
-        button.append(el('strong', '', `ON AIR ${output.toUpperCase()}`), el('small', '', ''));
+        button.append(el('strong', '', `ON AIR ${output.toUpperCase()}`));
         button.addEventListener('click', () => onIntent({ type: 'toggle', output }));
         buttons[output] = button;
         row.append(button);
@@ -58,7 +59,7 @@
       const cough = el('button', 'commentary-btn commentary-cough');
       cough.type = 'button';
       cough.id = 'commentary-cough';
-      cough.append(el('strong', '', 'COUGH'), el('small', '', 'hold'));
+      cough.append(el('strong', '', 'COUGH'));
       let coughDown = false;
       const press = (active) => {
         if (coughDown === active) return;
@@ -105,14 +106,15 @@
         const button = buttons[output];
         const info = next.outputs?.[output] || {};
         button.hidden = !info.available;
-        button.querySelector('small').textContent = info.label || '';
+        // The custom name is the button text.
+        button.querySelector('strong').textContent = info.label || `ON AIR ${output.toUpperCase()}`;
         const selected = next.selected === output;
         button.classList.toggle('selected', selected);
         button.classList.toggle('live', selected && next.live === output);
         button.setAttribute('aria-pressed', String(selected));
       }
       buttons.cough.classList.toggle('active', Boolean(next.cough));
-      tally.textContent = tallyText(next);
+      status.textContent = tallyText(next);
       picture.classList.toggle('live', Boolean(next.live));
       picture.classList.toggle('held', Boolean(next.selected && !next.live));
       stage.dataset.camAudio = next.camAudioLive ? 'live' : 'off';

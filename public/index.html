@@ -2559,19 +2559,14 @@
         max-height: none;
         object-fit: contain;
       }
-      .commentary-tally {
+      .commentary-status {
         position: absolute;
-        left: 12px;
-        top: 12px;
-        z-index: 4;
-        padding: 4px 10px;
-        border-radius: 6px;
-        background: #334155;
-        color: #e2e8f0;
-        font-size: 0.85rem;
-        font-weight: 700;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
       }
-      .commentary-picture.live .commentary-tally { background: #dc2626; color: #fff; }
       /* Comm cam column right of the picture. It carries the user's normal
          Talktome tally (red = program, green = preview). */
       .commentary-cam {
