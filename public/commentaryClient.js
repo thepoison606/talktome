@@ -38,10 +38,11 @@
       tally.setAttribute('role', 'status');
       camBox = el('div', 'commentary-cam');
       camBox.id = 'commentary-cam';
-      picture.append(tally, camBox);
-      // The area takes all free height; the picture is the largest 16:9 box in it.
+      picture.append(tally);
+      // The area takes all free height; the picture is the largest 16:9 box
+      // that fits next to the comm cam column, so they never overlap.
       area = el('div', 'commentary-picture-area');
-      area.append(picture);
+      area.append(picture, camBox);
       const row = el('div', 'commentary-buttons');
       for (const output of ['a', 'b']) {
         const button = el('button', 'commentary-btn commentary-onair');

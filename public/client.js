@@ -8732,7 +8732,10 @@ function sizeCommentaryTargetList(list, targetEls) {
   const appHeight = app?.clientHeight || window.innerHeight;
   const stage = document.getElementById('commentary-stage');
   const buttons = stage?.querySelector('.commentary-buttons');
-  const stageMinimum = stage ? stage.clientWidth * 9 / 16 + (buttons?.offsetHeight || 0) + 24 : appHeight;
+  // On narrow screens the comm cam sits under the picture and needs room too.
+  const cam = document.getElementById('commentary-cam');
+  const camBelow = window.innerWidth <= 640 && cam && cam.offsetParent ? cam.offsetHeight + 8 : 0;
+  const stageMinimum = stage ? stage.clientWidth * 9 / 16 + camBelow + (buttons?.offsetHeight || 0) + 24 : appHeight;
   const cap = Math.max(80, Math.floor(appHeight * COMMENTARY_TARGETS_MAX_SHARE), Math.floor(appHeight - stageMinimum));
   const height = Math.min(natural, cap);
   list.style.height = `${height}px`;

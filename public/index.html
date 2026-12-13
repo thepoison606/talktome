@@ -2518,32 +2518,24 @@
         flex: 1 1 auto;
         min-height: 8rem;
         container-type: size;
-        display: grid;
+        display: flex;
         /* Width-limited (phone): spare height goes above the picture, so the
            picture, buttons and targets stay together. */
-        place-items: end center;
+        align-items: flex-end;
+        justify-content: center;
+        gap: 0.5rem;
       }
       .commentary-picture {
+        --comm-cam-space: 0px;
         position: relative;
-        width: min(100cqw, calc(100cqh * 16 / 9));
+        flex: none;
+        width: min(calc(100cqw - var(--comm-cam-space)), calc(100cqh * 16 / 9));
         aspect-ratio: 16 / 9;
         margin: 0;
         background: #000;
         border-radius: 10px;
         overflow: hidden;
       }
-      /* The tally frame sits above the video. */
-      .commentary-picture::before {
-        content: "";
-        position: absolute;
-        inset: 0;
-        z-index: 3;
-        border: 4px solid transparent;
-        border-radius: inherit;
-        pointer-events: none;
-      }
-      .commentary-picture.live::before { border-color: #dc2626; }
-      .commentary-picture.held::before { border-color: #475569; }
       .commentary-picture.no-picture::after {
         content: "No picture feed configured";
         position: absolute;
@@ -2580,15 +2572,16 @@
         font-weight: 700;
       }
       .commentary-picture.live .commentary-tally { background: #dc2626; color: #fff; }
+      /* Comm cam column right of the picture. It carries the user's normal
+         Talktome tally (red = program, green = preview). */
       .commentary-cam {
-        position: absolute;
-        right: 12px;
-        bottom: 12px;
-        z-index: 2;
+        flex: none;
         display: grid;
         gap: 4px;
-        width: 22%;
-        min-width: 120px;
+        width: clamp(140px, 22cqw, 380px);
+      }
+      .commentary-picture-area:has(> .commentary-cam:not([hidden]):not(.no-camera)) .commentary-picture {
+        --comm-cam-space: calc(clamp(140px, 22cqw, 380px) + 0.5rem);
       }
       .commentary-cam[hidden],
       .commentary-cam.no-camera { display: none; }
@@ -2596,10 +2589,27 @@
         width: 100%;
         aspect-ratio: 16 / 9;
         object-fit: cover;
-        border: 2px solid rgba(255, 255, 255, 0.75);
-        border-radius: 6px;
+        border: 4px solid rgba(148, 163, 184, 0.35);
+        border-radius: 8px;
         background: #1b2333;
       }
+      body.commentary-mode.cut-camera .commentary-cam video { border-color: #e00000; }
+      body.commentary-mode.preview-camera .commentary-cam video { border-color: #00875a; }
+      /* Narrow screens: the comm cam goes under the picture, right-aligned.
+         (A media query: the area cannot query its own container size.) */
+      @media (max-width: 640px) {
+        .commentary-picture-area { flex-direction: column; align-items: center; justify-content: flex-end; }
+        .commentary-picture-area:has(> .commentary-cam:not([hidden]):not(.no-camera)) .commentary-picture {
+          --comm-cam-space: 0px;
+          width: min(100cqw, calc((100cqh - 28cqw - 3rem) * 16 / 9));
+        }
+        .commentary-cam { width: 45cqw; align-self: flex-end; }
+      }
+      /* In commentary mode the tally is shown on the comm cam only, not
+         around the whole screen. */
+      body.commentary-mode::after { border-color: transparent !important; }
+      html:has(> body.commentary-mode),
+      body.commentary-mode { background-color: #0b1120 !important; }
       .commentary-cam button,
       .commentary-cam [role="status"] {
         padding: 3px 6px;
