@@ -10,6 +10,7 @@ mod network_status;
 mod omt;
 mod port_audio_level;
 mod probe;
+mod tls_trust;
 mod video_media;
 mod virtual_input;
 mod webcam;
@@ -26,7 +27,7 @@ use probe::{ProbeManager, ProbeStartRequest, ProbeStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
 };
 use std::time::{Duration, Instant};
@@ -142,6 +143,7 @@ fn toggle_main_window_from_tray(app: &tauri::AppHandle, rect: tauri::Rect) {
 #[derive(Default)]
 struct BridgePresence {
     connection: Mutex<Option<(reqwest::Client, String, String, String)>>,
+    tls_revision: AtomicU64,
     quitting: AtomicBool,
     heartbeat_started: AtomicBool,
 }
@@ -179,6 +181,7 @@ struct BridgeAnnounceError {
 struct BridgeHttpClient {
     client: reqwest::Client,
     local_insecure_client: Mutex<Option<reqwest::Client>>,
+    pinned_client: Mutex<Option<(String, reqwest::Client)>>,
 }
 
 #[derive(Default)]
@@ -316,6 +319,7 @@ impl BridgeHttpClient {
         Ok(Self {
             client,
             local_insecure_client: Mutex::new(None),
+            pinned_client: Mutex::new(None),
         })
     }
 
@@ -323,7 +327,25 @@ impl BridgeHttpClient {
         &self,
         server_url: &str,
         allow_insecure_tls: bool,
+        trusted_certificate: Option<&str>,
     ) -> Result<reqwest::Client, String> {
+        if let Some(certificate) = trusted_certificate {
+            if !server_url.starts_with("https://") {
+                return Err("A trusted TLS certificate requires an HTTPS server URL.".into());
+            }
+            let mut cached = self
+                .pinned_client
+                .lock()
+                .map_err(|_| "TLS client is unavailable")?;
+            if let Some((saved, client)) = cached.as_ref() {
+                if saved == certificate {
+                    return Ok(client.clone());
+                }
+            }
+            let client = tls_trust::pinned_client(certificate)?;
+            *cached = Some((certificate.to_owned(), client.clone()));
+            return Ok(client);
+        }
         if !allow_insecure_tls {
             return Ok(self.client.clone());
         }
@@ -412,6 +434,7 @@ impl BridgeEventStreamManager {
 struct BridgeEventStreamRequest {
     #[serde(default)]
     allow_insecure_tls: bool,
+    trusted_certificate: Option<String>,
     stream_id: String,
     server_url: String,
     api_key: String,
@@ -521,15 +544,39 @@ fn resize_main_window_to_content(app: AppHandle, height: f64) -> Result<(), Stri
 }
 
 #[tauri::command]
+async fn probe_bridge_certificate(server_url: String) -> Result<tls_trust::CertificateProbe, String> {
+    let server_url = normalize_server_url(&server_url)?;
+    tls_trust::probe(&server_url).await
+}
+
+#[tauri::command]
+fn clear_bridge_presence_for_tls_change(
+    presence: tauri::State<'_, BridgePresence>,
+) -> Result<(), String> {
+    let mut connection = presence
+        .connection
+        .lock()
+        .map_err(|_| "Bridge presence lock failed")?;
+    presence.tls_revision.fetch_add(1, Ordering::SeqCst);
+    *connection = None;
+    Ok(())
+}
+
+#[tauri::command]
 async fn announce_bridge(
     app: AppHandle,
     server_url: String,
     api_key: String,
     allow_insecure_tls: Option<bool>,
+    trusted_certificate: Option<String>,
     bridge_id: Option<String>,
     bridge_name: String,
     inventory: AudioInventory,
 ) -> Result<BridgeAnnounceResponse, String> {
+    let tls_revision = app
+        .state::<BridgePresence>()
+        .tls_revision
+        .load(Ordering::SeqCst);
     if app
         .state::<BridgePresence>()
         .quitting
@@ -561,16 +608,19 @@ async fn announce_bridge(
         inventory: &inventory,
     };
 
-    let response = app
-        .state::<BridgeHttpClient>()
-        .for_server(&server_url, allow_insecure_tls.unwrap_or(false))?
+    let client = app.state::<BridgeHttpClient>().for_server(
+        &server_url,
+        allow_insecure_tls.unwrap_or(false),
+        trusted_certificate.as_deref(),
+    )?;
+    let response = client
         .post(format!("{server_url}/api/v1/bridge/announce"))
         .bearer_auth(api_key)
         .json(&payload)
         .timeout(BRIDGE_HTTP_REQUEST_TIMEOUT)
         .send()
         .await
-        .map_err(|err| format!("bridge announce request failed: {err}"))?;
+        .map_err(|err| tls_trust::request_error("bridge announce request failed", err))?;
     let status = response.status();
     let body = response
         .text()
@@ -588,21 +638,25 @@ async fn announce_bridge(
 
     let announced = serde_json::from_str::<BridgeAnnounceResponse>(&body)
         .map_err(|err| format!("failed to parse bridge announce response: {err}"))?;
-    let client = app
-        .state::<BridgeHttpClient>()
-        .for_server(&server_url, allow_insecure_tls.unwrap_or(false))?;
-    *app.state::<BridgePresence>()
-        .connection
-        .lock()
-        .map_err(|_| "Bridge presence lock failed")? = Some((
-        client,
-        server_url,
-        announced.bridge.id.clone(),
-        announced
-            .bridge_token
-            .clone()
-            .unwrap_or_else(|| api_key.to_string()),
-    ));
+    {
+        let presence = app.state::<BridgePresence>();
+        let mut connection = presence
+            .connection
+            .lock()
+            .map_err(|_| "Bridge presence lock failed")?;
+        if presence.tls_revision.load(Ordering::SeqCst) != tls_revision {
+            return Err("Bridge TLS settings changed while connecting.".into());
+        }
+        *connection = Some((
+            client,
+            server_url,
+            announced.bridge.id.clone(),
+            announced
+                .bridge_token
+                .clone()
+                .unwrap_or_else(|| api_key.to_string()),
+        ));
+    }
     if !app
         .state::<BridgePresence>()
         .heartbeat_started
@@ -616,14 +670,16 @@ async fn announce_bridge(
                 if presence.quitting.load(Ordering::SeqCst) {
                     break;
                 }
-                let connection = presence
-                    .connection
-                    .lock()
-                    .ok()
-                    .and_then(|value| value.clone());
-                if let Some((client, server, id, token)) = connection {
+                let connection = presence.connection.lock().ok().and_then(|value| {
+                    let revision = presence.tls_revision.load(Ordering::SeqCst);
+                    value.clone().map(|connection| (connection, revision))
+                });
+                if let Some(((client, server, id, token), revision)) = connection {
                     let network_server = server.clone();
                     let device_status = tauri::async_runtime::spawn_blocking(move || network_status::report(&network_server)).await.ok();
+                    if presence.tls_revision.load(Ordering::SeqCst) != revision {
+                        continue;
+                    }
                     let _ = client
                         .post(format!("{server}/api/v1/bridge/{id}/status"))
                         .bearer_auth(token)
@@ -643,6 +699,7 @@ async fn bridge_api_request(
     server_url: String,
     api_key: String,
     allow_insecure_tls: Option<bool>,
+    trusted_certificate: Option<String>,
     method: String,
     path: String,
     body: Option<serde_json::Value>,
@@ -660,7 +717,11 @@ async fn bridge_api_request(
     let method = reqwest::Method::from_bytes(method.trim().to_uppercase().as_bytes())
         .map_err(|_| "Invalid bridge API method".to_string())?;
     let mut request = http
-        .for_server(&server_url, allow_insecure_tls.unwrap_or(false))?
+        .for_server(
+            &server_url,
+            allow_insecure_tls.unwrap_or(false),
+            trusted_certificate.as_deref(),
+        )?
         .request(method, format!("{server_url}{path}"))
         .bearer_auth(api_key)
         .timeout(BRIDGE_HTTP_REQUEST_TIMEOUT);
@@ -670,7 +731,7 @@ async fn bridge_api_request(
     let response = request
         .send()
         .await
-        .map_err(|err| format!("bridge API request failed: {err}"))?;
+        .map_err(|err| tls_trust::request_error("bridge API request failed", err))?;
     let status = response.status();
     let text = response
         .text()
@@ -860,8 +921,12 @@ fn start_bridge_event_stream(
         return Err("Bridge output stream prefix is required".to_string());
     }
 
+    let client = http.for_server(
+        &server_url,
+        request.allow_insecure_tls,
+        request.trusted_certificate.as_deref(),
+    )?;
     let stop_flag = streams.start(&stream_id)?;
-    let client = http.for_server(&server_url, request.allow_insecure_tls)?;
     tauri::async_runtime::spawn(async move {
         tauri::async_runtime::spawn(run_bridge_health_reporter(
             app.clone(),
@@ -1025,7 +1090,7 @@ async fn run_bridge_event_stream(
         .bearer_auth(api_key)
         .send()
         .await
-        .map_err(|err| format!("bridge event stream request failed: {err}"))?;
+        .map_err(|err| tls_trust::request_error("bridge event stream request failed", err))?;
     let status = response.status();
     if !status.is_success() {
         return Err(format!("bridge event stream failed with HTTP {status}"));
@@ -1262,6 +1327,8 @@ pub fn run() {
             activate_bridge_output,
             announce_bridge,
             bridge_api_request,
+            clear_bridge_presence_for_tls_change,
+            probe_bridge_certificate,
             get_audio_probe_ports_status,
             get_audio_device_snapshot,
             get_autostart_enabled,
@@ -1365,9 +1432,10 @@ mod tests {
             assert!(!super::is_local_tls_server(url), "{url}");
         }
         let client = super::BridgeHttpClient::new().unwrap();
-        assert!(client.for_server("https://example.com", false).is_ok());
-        assert!(client.for_server("https://example.com", true).is_err());
-        assert!(client.for_server("https://192.168.1.1", true).is_ok());
+        assert!(client.for_server("https://example.com", false, None).is_ok());
+        assert!(client.for_server("https://example.com", true, None).is_err());
+        assert!(client.for_server("https://192.168.1.1", true, None).is_ok());
+        assert!(client.for_server("https://192.168.1.1", true, Some("invalid")).is_err());
     }
 
     #[test]

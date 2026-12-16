@@ -107,22 +107,88 @@ test('queued keychain writes preserve the last edit even when reverting to the s
 test('changing the TLS choice stops existing native streams before applying new settings', async () => {
   const source = fs.readFileSync(require.resolve('../bridge-client/src/app.js'), 'utf8');
   const start = source.indexOf('allowInsecureTlsInput.addEventListener("change"');
+  const apply = source.indexOf('async function applyBridgeTlsChoice(');
   let listener, finishStop; const events = [];
+  let notifyStopStarted;
+  const stopStarted = new Promise(resolve => { notifyStopStarted = resolve; });
   const ctx = {
+    invoke: null,
     allowInsecureTlsInput: { checked: false, addEventListener: (_, fn) => { listener = fn; } },
     credentialServer: () => url,
     localStorage: { setItem() {} },
     managedSessions: new Map([['one', { ready: true }]]),
     managedEventStreamsNeedRestart: false,
-    stopManagedEventStream: () => new Promise(resolve => { finishStop = () => { events.push('stopped'); resolve(); }; }),
+    stopManagedEventStream: () => new Promise(resolve => {
+      finishStop = () => { events.push('stopped'); resolve(); };
+      notifyStopStarted();
+    }),
     scheduleBridgeSettingsApply: () => events.push('apply'),
   };
-  vm.runInNewContext(source.slice(start, source.indexOf('window.addEventListener("beforeunload"', start)), ctx);
+  vm.createContext(ctx);
+  vm.runInContext(source.slice(apply, source.indexOf('function getBridgeCredential(', apply)), ctx);
+  vm.runInContext(source.slice(start, source.indexOf('window.addEventListener("beforeunload"', start)), ctx);
   const pending = listener();
+  await stopStarted;
   assert.deepEqual(events, []);
   finishStop(); await pending;
   assert.deepEqual(events, ['stopped', 'apply']);
   assert.equal(ctx.managedEventStreamsNeedRestart, true);
+});
+
+test('the public Bridge certificate is applied only after confirmation and only for that server', async () => {
+  const source = fs.readFileSync(require.resolve('../bridge-client/src/app.js'), 'utf8');
+  const primary = 'https://203.0.113.12:8443';
+  const other = 'https://203.0.113.12:443';
+  const certificate = 'aabb';
+  let server = primary;
+  let reconnected = 0;
+  const localStorage = storage();
+  localStorage.setItem = (key, value) => localStorage.values.set(key, value);
+  const dialog = { open: false, showModal() { this.open = true; }, addEventListener(_, listener) { this.close = listener; } };
+  const ctx = vm.createContext({
+    localStorage,
+    credentialServer: () => server,
+    certificateProbeRunning: false,
+    pendingCertificate: null,
+    certificateDialog: dialog,
+    certificateAddress: {},
+    certificateFingerprint: {},
+    checkCertificateButton: { addEventListener() {} },
+    forgetCertificateButton: { addEventListener() {} },
+    allowInsecureTlsInput: {},
+    invoke: async (command, args) => {
+      if (command === 'clear_bridge_presence_for_tls_change') return;
+      assert.equal(command, 'probe_bridge_certificate');
+      assert.deepEqual({ ...args }, { serverUrl: primary });
+      return { certificate, sha256: '10'.repeat(32) };
+    },
+    managedSessions: new Map(),
+    managedEventStreamsNeedRestart: false,
+    stopManagedEventStream: () => {},
+    scheduleBridgeSettingsApply: () => { reconnected++; },
+  });
+  vm.runInContext(source.slice(source.indexOf('function trustedCertificateKey('), source.indexOf('function getBridgeCredential(')), ctx);
+  vm.runInContext(source.slice(source.indexOf('checkCertificateButton.addEventListener('), source.indexOf('allowInsecureTlsInput.addEventListener("change"')), ctx);
+
+  await ctx.checkBridgeCertificate();
+  assert.equal(ctx.certificateFingerprint.textContent, Array(32).fill('10').join(':'));
+  assert.equal(ctx.bridgeTlsOptions().trustedCertificate, null);
+  dialog.open = false;
+  dialog.returnValue = 'trust';
+  server = other;
+  await dialog.close();
+  assert.equal(ctx.bridgeTlsOptions(primary).trustedCertificate, null);
+  assert.equal(reconnected, 0);
+
+  server = primary;
+  await ctx.checkBridgeCertificate();
+  dialog.open = false;
+  dialog.returnValue = 'trust';
+  await dialog.close();
+  assert.equal(ctx.bridgeTlsOptions(primary).trustedCertificate, certificate);
+  assert.equal(ctx.bridgeTlsOptions(primary).allowInsecureTls, false);
+  assert.equal(ctx.bridgeTlsOptions(other).trustedCertificate, null);
+  assert.equal(reconnected, 1);
 });
 
 test('restarted native streams use fresh IDs so late events cannot affect the new connection', async () => {
@@ -133,7 +199,7 @@ test('restarted native streams use fresh IDs so late events cannot affect the ne
     invoke: async (_, args) => ids.push(args.request.streamId), listen: true,
     ensureNativeBridgeEventListener: async () => true,
     getBridgeCredential: () => 'test-token',
-    bridgeAllowsUntrustedTls: () => false,
+    bridgeTlsOptions: () => ({ allowInsecureTls: false, trustedCertificate: 'aabb' }),
     normalizeServerUrl: value => value,
     serverUrlInput: { value: url },
     managedSessionPath: () => '/api/v1/bridge/sessions/session/events/stream',

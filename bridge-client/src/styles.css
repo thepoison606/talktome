@@ -887,7 +887,37 @@ ul {
 
 .managed-port-card [data-video-status][hidden] { display: none; }
 
-.local-tls-choice { margin-top: 0.65rem; white-space: normal; font-size: 0.8rem; }
+.server-tls-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.65rem;
+  font-size: 0.8rem;
+}
+
+.local-tls-choice { white-space: normal; }
+
+.server-certificate-dialog {
+  max-width: min(28rem, calc(100vw - 2rem));
+  border: 1px solid var(--target-picker-border);
+  border-radius: 8px;
+  background: var(--target-picker-surface);
+  color: var(--target-picker-text);
+  padding: 1rem;
+}
+
+.server-certificate-dialog::backdrop { background: var(--target-picker-backdrop); }
+.server-certificate-dialog h2 { margin: 0; font-size: 1rem; }
+.server-certificate-dialog p, .server-certificate-dialog code { overflow-wrap: anywhere; }
+.server-certificate-dialog code { display: block; user-select: text; }
+
+.server-certificate-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
 
 .port-audio-popover .port-audio-noise { display: flex; margin-top: 12px; gap: 6px; font-size: .78rem; }
 .port-audio-tone { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 10px; font-size: .78rem; }
