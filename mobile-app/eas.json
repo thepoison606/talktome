@@ -16,21 +16,17 @@
       "env": {
         "TALKTOME_IOS_BUNDLE_IDENTIFIER": "de.talktome.app",
         "TALKTOME_APPLE_TEAM_ID": "FRVSN9AQLM",
-        "TALKTOME_MOBILE_BUILD_NUMBER": "133",
-        "TALKTOME_MOBILE_VERSION": "1.6.12"
+        "TALKTOME_MOBILE_BUILD_NUMBER": "135",
+        "TALKTOME_MOBILE_VERSION": "1.6.14"
       },
       "ios": {
-        "image": "macos-tahoe-26.6-xcode-27.2"
+        "image": "macos-tahoe-26.6-xcode-27.2",
+        "env": {
+          "TALKTOME_IOS_TLS_EXCEPTION_IP": "78.46.183.127"
+        }
       },
       "android": {
         "buildType": "app-bundle"
-      }
-    },
-    "ios-testflight": {
-      "extends": "production",
-      "env": {
-        "TALKTOME_MOBILE_BUILD_NUMBER": "134",
-        "TALKTOME_IOS_TLS_EXCEPTION_IP": "78.46.183.127"
       }
     },
     "play-beta": {
