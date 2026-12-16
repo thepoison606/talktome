@@ -147,6 +147,10 @@ test('Bridge prompts once until settings are submitted again and trusts only a c
   const localStorage = storage();
   localStorage.setItem = (key, value) => localStorage.values.set(key, value);
   const dialog = { open: false, showModal() { this.open = true; }, addEventListener(_, listener) { this.close = listener; } };
+  const field = () => ({
+    events: {},
+    addEventListener(event, callback) { this.events[event] = callback; },
+  });
   const ctx = vm.createContext({
     localStorage,
     credentialServer: () => server,
@@ -159,8 +163,12 @@ test('Bridge prompts once until settings are submitted again and trusts only a c
     forgetCertificateButton: { addEventListener(_, listener) { this.click = listener; } },
     localTlsChoice: {},
     allowInsecureTlsInput: {},
-    serverUrlInput: {},
-    apiKeyInput: {},
+    serverUrlInput: field(),
+    apiKeyInput: field(),
+    bridgeNameInput: field(),
+    credentialInputServer: primary,
+    bridgeSettingsApplyTimer: null,
+    saveBridgeSettings() {},
     invoke: async (command, args) => {
       if (command === 'clear_bridge_presence_for_tls_change') return;
       assert.equal(command, 'probe_bridge_certificate');
@@ -174,6 +182,8 @@ test('Bridge prompts once until settings are submitted again and trusts only a c
     scheduleBridgeSettingsApply: () => { reconnects += 1; },
   });
   vm.runInContext(source.slice(source.indexOf('function trustedCertificateKey('), source.indexOf('function getBridgeCredential(')), ctx);
+  const inputs = source.indexOf('[serverUrlInput, apiKeyInput, bridgeNameInput].forEach');
+  vm.runInContext(source.slice(inputs, source.indexOf('certificateDialog.addEventListener', inputs)), ctx);
   vm.runInContext(source.slice(source.indexOf('certificateDialog.addEventListener("close"'), source.indexOf('allowInsecureTlsInput.addEventListener("change"')), ctx);
 
   await ctx.offerBridgeCertificate('Unauthorized', primary, 0);
@@ -189,10 +199,11 @@ test('Bridge prompts once until settings are submitted again and trusts only a c
   assert.equal(dialog.open, false);
   assert.equal(probes, 1);
 
-  ctx.submitBridgeConnectionSettings(ctx.apiKeyInput);
+  ctx.apiKeyInput.events.input();
+  ctx.apiKeyInput.events.blur();
   await ctx.offerBridgeCertificate(tlsError, primary, 0);
   assert.equal(dialog.open, false);
-  await ctx.offerBridgeCertificate(tlsError, primary, 1);
+  await ctx.offerBridgeCertificate(tlsError, primary, 2);
   assert.equal(dialog.open, true);
 
   dialog.open = false;
@@ -202,8 +213,8 @@ test('Bridge prompts once until settings are submitted again and trusts only a c
   assert.equal(ctx.bridgeTlsOptions(primary).trustedCertificate, null);
 
   server = primary;
-  ctx.submitBridgeConnectionSettings(ctx.serverUrlInput);
-  await ctx.offerBridgeCertificate(tlsError, primary, 2);
+  ctx.serverUrlInput.events.keydown({ key: 'Enter', preventDefault() {} });
+  await ctx.offerBridgeCertificate(tlsError, primary, 3);
   dialog.open = false;
   dialog.returnValue = 'trust';
   await dialog.close();
@@ -218,7 +229,7 @@ test('Bridge prompts once until settings are submitted again and trusts only a c
   assert.equal(ctx.bridgeTlsOptions(primary).trustedCertificate, null);
   assert.equal(ctx.localTlsChoice.hidden, false);
   assert.equal(ctx.forgetCertificateButton.hidden, true);
-  await ctx.offerBridgeCertificate(tlsError, primary, 3);
+  await ctx.offerBridgeCertificate(tlsError, primary, 4);
   assert.equal(dialog.open, false);
   assert.equal(probes, 3);
   assert.equal(reconnects, 4);

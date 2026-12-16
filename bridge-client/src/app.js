@@ -4465,8 +4465,15 @@ bridgePorts?.addEventListener("pointerdown", startManagedRangeInteraction);
 window.addEventListener("pointerup", finishManagedRangeInteraction);
 window.addEventListener("pointercancel", finishManagedRangeInteraction);
 [serverUrlInput, apiKeyInput, bridgeNameInput].forEach((input) => {
+  const isConnectionInput = input !== bridgeNameInput;
+  let edited = false;
+  const submit = () => {
+    edited = false;
+    submitBridgeConnectionSettings(input);
+  };
   input.addEventListener("input", () => {
-    if (input === serverUrlInput || input === apiKeyInput) certificatePromptRevision += 1;
+    edited = true;
+    if (isConnectionInput) certificatePromptRevision += 1;
     saveBridgeSettings();
     if (input === serverUrlInput) {
       if (credentialServer() !== credentialInputServer) {
@@ -4484,9 +4491,11 @@ window.addEventListener("pointercancel", finishManagedRangeInteraction);
   input.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || event.isComposing) return;
     event.preventDefault();
-    submitBridgeConnectionSettings(input);
+    submit();
   });
-  input.addEventListener("change", () => submitBridgeConnectionSettings(input));
+  input.addEventListener(isConnectionInput ? "blur" : "change", () => {
+    if (edited) submit();
+  });
 });
 certificateDialog.addEventListener("close", async () => {
   const candidate = pendingCertificate;
