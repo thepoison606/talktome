@@ -254,6 +254,7 @@ function getAllUsers() {
       user_bridge_endpoints.updated_at AS bridge_updated_at,
       COALESCE(user_commentary.enabled, 0) AS commentary_enabled,
       user_commentary.picture_feed_id AS commentary_picture_feed_id,
+      user_commentary.extra_feed_id AS commentary_extra_feed_id,
       user_commentary.cam_feed_id AS commentary_cam_feed_id,
       COALESCE(user_commentary.cam_audio, 'a') AS commentary_cam_audio,
       user_commentary.onair_a_target AS commentary_onair_a_target,
@@ -296,6 +297,7 @@ function getUserById(id) {
       user_bridge_endpoints.updated_at AS bridge_updated_at,
       COALESCE(user_commentary.enabled, 0) AS commentary_enabled,
       user_commentary.picture_feed_id AS commentary_picture_feed_id,
+      user_commentary.extra_feed_id AS commentary_extra_feed_id,
       user_commentary.cam_feed_id AS commentary_cam_feed_id,
       COALESCE(user_commentary.cam_audio, 'a') AS commentary_cam_audio,
       user_commentary.onair_a_target AS commentary_onair_a_target,
@@ -1038,15 +1040,16 @@ function getConfiguredBridgeTargetsForUser(userId) {
 // targets of a Bridge trigger: it is shown for the user without a manual
 // assignment (grey in the matrix). The feed must still be in the production.
 function getConfiguredCommentaryTargetsForUser(userId) {
-  const row = db.prepare(`
-    SELECT c.picture_feed_id AS feedId, f.name AS name
+  const rows = db.prepare(`
+    SELECT f.id AS feedId, f.name AS name
     FROM user_commentary c
     JOIN users u ON u.id = c.user_id
-    JOIN feeds f ON f.id = c.picture_feed_id
+    JOIN feeds f ON f.id IN (c.picture_feed_id, c.extra_feed_id)
     WHERE c.user_id = ? AND c.enabled = 1 AND u.is_superadmin = 0 AND u.is_guest_profile = 0
-  `).get(Number(userId));
-  return row ? [{ targetType: 'feed', targetId: Number(row.feedId), name: row.name, canTalk: false,
-    bridgeManaged: true, commentaryManaged: true }] : [];
+    ORDER BY f.id = c.picture_feed_id DESC
+  `).all(Number(userId));
+  return rows.map(row => ({ targetType: 'feed', targetId: Number(row.feedId), name: row.name, canTalk: false,
+    bridgeManaged: true, commentaryManaged: true }));
 }
 
 const productionHasFeedStmt = db.prepare('SELECT 1 FROM production_feeds WHERE production_id = ? AND feed_id = ?');
@@ -1341,7 +1344,7 @@ function exportDatabaseSnapshot() {
       ORDER BY user_id
     `).all(),
     userCommentary: db.prepare(`
-      SELECT user_id, enabled, picture_feed_id, cam_feed_id, cam_audio,
+      SELECT user_id, enabled, picture_feed_id, extra_feed_id, cam_feed_id, cam_audio,
         onair_a_target, onair_a_label, onair_b_target, onair_b_label, allow_latch, updated_at
       FROM user_commentary
       ORDER BY user_id
@@ -1739,7 +1742,10 @@ function importDatabaseSnapshot(snapshot) {
     });
 
     userCommentary.forEach((row) => {
-      writeUserCommentary(Number(row.user_id), row, String(row.updated_at || new Date().toISOString()));
+      // Backup rows carry plain column names; the config reader expects the
+      // commentary_ prefix used by the user queries.
+      const prefixed = Object.fromEntries(Object.entries(row).map(([key, value]) => [`commentary_${key}`, value]));
+      writeUserCommentary(Number(row.user_id), { ...row, ...prefixed }, String(row.updated_at || new Date().toISOString()));
     });
 
     feedBridgeEndpoints.forEach((row) => {
@@ -2137,13 +2143,14 @@ function updateUserBridgeEndpoint(userId, config = {}) {
 
 const upsertUserCommentaryStmt = db.prepare(`
   INSERT INTO user_commentary (
-    user_id, enabled, picture_feed_id, cam_feed_id, cam_audio,
+    user_id, enabled, picture_feed_id, extra_feed_id, cam_feed_id, cam_audio,
     onair_a_target, onair_a_label, onair_b_target, onair_b_label, allow_latch, updated_at
   )
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(user_id) DO UPDATE SET
     enabled = excluded.enabled,
     picture_feed_id = excluded.picture_feed_id,
+    extra_feed_id = excluded.extra_feed_id,
     cam_feed_id = excluded.cam_feed_id,
     cam_audio = excluded.cam_audio,
     onair_a_target = excluded.onair_a_target,
@@ -2166,6 +2173,7 @@ function writeUserCommentary(userId, config, updatedAt = new Date().toISOString(
     Number(userId),
     normalized.enabled ? 1 : 0,
     feedOrNull(normalized.pictureFeedId),
+    feedOrNull(normalized.extraFeedId),
     feedOrNull(normalized.camFeedId),
     normalized.camAudio,
     targetJson(normalized.outputs.a.target),

@@ -24,6 +24,7 @@
     return {
       enabled: Boolean(Number(user.commentary_enabled)),
       pictureFeedId: user.commentary_picture_feed_id ?? null,
+      extraFeedId: user.commentary_extra_feed_id ?? null,
       camFeedId: user.commentary_cam_feed_id ?? null,
       camAudio: ['a', 'b', 'both', 'mic'].includes(user.commentary_cam_audio) ? user.commentary_cam_audio : 'a',
       onAirATarget: parseTarget(user.commentary_onair_a_target),
@@ -94,6 +95,12 @@
                 <label for="commentary-picture-feed-${id}">Picture feed</label>
                 ${renderFeedSelect(`commentary-picture-feed-${id}`, feeds, config.pictureFeedId, assignedFeedIds)}
               </div>
+              <div class="field-group">
+                <label for="commentary-extra-feed-${id}">Extra feed (small window above the comm cam)</label>
+                ${renderFeedSelect(`commentary-extra-feed-${id}`, feeds, config.extraFeedId, assignedFeedIds)}
+              </div>
+            </div>
+            <div class="bridge-channel-row commentary-row">
               <div class="field-group commentary-latch-field">
                 <label class="admin-switch" for="commentary-allow-latch-${id}">
                   <input type="checkbox" id="commentary-allow-latch-${id}" role="switch" ${config.allowLatch ? 'checked' : ''}>
@@ -160,6 +167,7 @@
     const payload = {
       enabled: Boolean(el('enabled')?.checked),
       pictureFeedId: feed('picture-feed'),
+      extraFeedId: feed('extra-feed'),
       camFeedId: camEnabled ? feed('cam-feed') : null,
       camAudio: el('cam-audio')?.value || 'a',
       onAirATarget: toTarget(el('onair-a-target')?.value),
@@ -170,6 +178,9 @@
     };
     if (payload.enabled) {
       if (!payload.onAirATarget) throw new Error('Choose an On Air A target');
+      if (payload.extraFeedId != null && payload.extraFeedId === payload.pictureFeedId) {
+        throw new Error('The extra feed must differ from the picture feed');
+      }
       if (camEnabled && payload.camFeedId == null) throw new Error('Choose a comm cam feed, or turn the comm cam off');
       if (payload.camFeedId != null && (payload.camAudio === 'b' || payload.camAudio === 'both') && !payload.onAirBTarget) {
         throw new Error('Comm cam audio uses On Air B: choose an On Air B target');
@@ -184,6 +195,7 @@
     return {
       commentary_enabled: payload.enabled ? 1 : 0,
       commentary_picture_feed_id: payload.pictureFeedId,
+      commentary_extra_feed_id: payload.extraFeedId,
       commentary_cam_feed_id: payload.camFeedId,
       commentary_cam_audio: payload.camAudio,
       commentary_onair_a_target: json(payload.onAirATarget),

@@ -17,6 +17,8 @@ function element(tag) {
     addEventListener(type, fn) { listeners.set(type, [...(listeners.get(type) || []), fn]); },
     dispatch(type, event = {}) { for (const fn of listeners.get(type) || []) fn({ preventDefault() {}, ...event }); },
     append(...nodes) { for (const n of nodes) { n.parentNode?.children.splice(n.parentNode.children.indexOf(n), 1); n.parentNode = node; node.children.push(n); } },
+    prepend(n) { n.parentNode?.children.splice(n.parentNode.children.indexOf(n), 1); n.parentNode = node; node.children.unshift(n); },
+    style: {},
     insertBefore(n, next) { node.append(n); },
     querySelector(sel) { return node.children.find(c => c.tagName === sel) || null; },
   };
@@ -130,4 +132,54 @@ test('top bar opens at the top edge, stays while hovered or pinned and closes af
   docListeners.find(([type]) => type === 'pointerdown')[1]({ target: {} });
   runTimers();
   assert(!open(), 'touch: tap elsewhere closes');
+});
+
+test('extra feed is pinned into its own tile above the comm cam', () => {
+  const { view, stage, calls } = setup();
+  view.apply(config({ extraFeedId: 6 }));
+  assert.deepEqual(calls.filter(c => c[0] === 'pin').map(c => c[1]), ['feed-4', 'feed-6']);
+  const [area] = stage.children;
+  const [, side] = area.children;
+  assert.deepEqual(side.children.map(c => c.id), ['commentary-extra', 'commentary-cam']);
+  assert(area.classList.contains('has-extra'));
+  assert.equal(side.children[0].hidden, false);
+  calls.length = 0;
+  view.apply(config({ extraFeedId: null }));
+  assert.deepEqual(calls.filter(c => c[0] !== 'publish'), [['unpin', 'feed-6']]);
+  assert(!area.classList.contains('has-extra'));
+});
+
+test('separate window: the picture moves out and comes back when the window closes', () => {
+  const { stage, calls } = setup();
+  const listeners = {};
+  const popupDoc = { head: element('head'), body: element('body'), createElement: element, addEventListener() {} };
+  const popup = {
+    closed: false, document: popupDoc,
+    addEventListener: (type, fn) => { listeners[type] = fn; },
+    close() { this.closed = true; listeners.pagehide?.(); },
+  };
+  let blocked = false;
+  const win = { open: () => (blocked ? null : popup), addEventListener() {}, innerWidth: 1280, innerHeight: 800 };
+  const body = element('body');
+  const doc = { body, defaultView: win, createElement: element,
+    getElementById: id => (id === 'commentary-stage' ? stage : null) };
+  const modes = [];
+  const view = createView({ doc, feedVideo: { pin() {}, unpin() {}, setPublishFeed() {} }, onModeChange: m => modes.push(m) });
+  view.apply(config());
+  const [area] = stage.children;
+  const picture = area.children[0];
+
+  assert.equal(view.setPictureMode('window'), 'window');
+  assert.equal(picture.parentNode, popupDoc.body, 'picture is in the separate window');
+  assert(area.classList.contains('floating'), 'extra feed and comm cam share the area');
+  popup.close();
+  assert.equal(view.pictureMode(), 'docked', 'closing the window docks the picture');
+  assert.equal(area.children[0], picture);
+  assert.deepEqual(modes, ['window', 'docked']);
+
+  blocked = true;
+  popup.closed = false;
+  assert.equal(view.setPictureMode('window'), 'docked', 'a blocked pop-up keeps the picture docked');
+  assert.equal(area.children[0], picture);
+  void calls;
 });

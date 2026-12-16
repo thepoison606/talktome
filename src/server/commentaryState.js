@@ -49,6 +49,7 @@ function normalizeCommentaryConfig(raw = {}) {
   return {
     enabled: Boolean(Number(pick('enabled', 'commentary_enabled')) || pick('enabled', 'commentary_enabled') === true),
     pictureFeedId: normalizeFeedId(pick('pictureFeedId', 'commentary_picture_feed_id')),
+    extraFeedId: normalizeFeedId(pick('extraFeedId', 'commentary_extra_feed_id')),
     camFeedId: normalizeFeedId(pick('camFeedId', 'commentary_cam_feed_id')),
     camAudio: CAM_AUDIO_MODES.includes(camAudio) ? camAudio : 'a',
     allowLatch: Boolean(Number(pick('allowLatch', 'commentary_allow_latch')) || pick('allowLatch', 'commentary_allow_latch') === true),
@@ -71,6 +72,10 @@ function validateCommentaryConfig(config, { feeds = [], allowedTargets = null } 
     else if (!feed.videoAllowed) errors.push(`${name} feed "${feed.name}" does not allow feed video`);
   };
   checkFeed(config.pictureFeedId, 'Picture');
+  checkFeed(config.extraFeedId, 'Extra');
+  if (config.extraFeedId != null && config.extraFeedId === config.pictureFeedId) {
+    errors.push('The extra feed must differ from the picture feed');
+  }
   checkFeed(config.camFeedId, 'Comm cam');
   if (!config.outputs.a.target) errors.push('On Air A needs a target');
   if ((config.camAudio === 'b' || config.camAudio === 'both') && config.camFeedId != null && !config.outputs.b.target) {

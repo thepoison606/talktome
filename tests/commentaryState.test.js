@@ -37,6 +37,8 @@ test('validation requires an On Air A target and video-enabled feeds', () => {
   assert.deepEqual(validateCommentaryConfig(config({ camAudio: 'b', onAirBTarget: null }), { feeds: [{ id: 1, videoAllowed: true }, { id: 2, videoAllowed: true }] }),
     ['Comm cam audio uses On Air B, but On Air B has no target']);
   assert.deepEqual(validateCommentaryConfig(normalizeCommentaryConfig({ enabled: false })), []);
+  assert.ok(validateCommentaryConfig(config({ extraFeedId: 1 }), { feeds: [{ id: 1, videoAllowed: true }, { id: 2, videoAllowed: true }] })
+    .some(e => /extra feed must differ/.test(e)));
   assert.ok(validateCommentaryConfig(config(), { feeds: [{ id: 1, videoAllowed: true }, { id: 2, videoAllowed: true }], allowedTargets: [A] })
     .some(e => /On Air B target is not available/.test(e)));
 });

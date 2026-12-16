@@ -371,7 +371,8 @@
     // independent of the row's expanded state and target layer.
     function pin(key, container, name = '') {
       if (!enabled || !key || !container) return;
-      for (const other of feeds.values()) if (other.pinned && other.key !== key) unpin(other.key);
+      // One feed per container; other containers keep their pinned feed.
+      for (const other of feeds.values()) if (other.pinned === container && other.key !== key) unpin(other.key);
       const state = stateFor(key);
       if (!state.name) state.name = name;
       ensureElements(state);

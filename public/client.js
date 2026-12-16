@@ -3976,6 +3976,11 @@ document.addEventListener("DOMContentLoaded", () => {
     feedVideo,
     onIntent: sendCommentaryIntent,
     onLayoutChange: () => { updateTargetLayerControls(); schedulePttButtonSizing(); },
+    onToggleWindow: () => setCommentaryPictureMode('window'),
+    onModeChange: (mode) => {
+      const select = document.getElementById('commentary-picture-mode');
+      if (select) select.value = mode;
+    },
   });
   if (commentaryView) {
     window.TalktomeCommentary.createTopbarAutoHide({
@@ -4047,6 +4052,52 @@ document.addEventListener("DOMContentLoaded", () => {
     refreshCommentaryCameraSelect().catch(() => {});
   });
 
+  // Commentary mode: the main picture can open in a separate browser window
+  // (e.g. on another screen). Browsers only open windows on a click, so after
+  // a reload the picture always starts docked.
+  const commentaryPictureModeSelect = document.getElementById('commentary-picture-mode');
+  try {
+    for (const key of ['commentaryPictureMode', 'commentaryPictureFloating', 'commentaryFloatGeometry']) clientLocalStorage.removeItem(key);
+  } catch {}
+  function setCommentaryPictureMode(value) {
+    const mode = commentaryView?.setPictureMode(value) || 'docked';
+    if (commentaryPictureModeSelect) commentaryPictureModeSelect.value = mode;
+    if (value === 'window' && mode !== 'window') {
+      window.alert('The browser blocked the separate window. Allow pop-ups for this page and try again.');
+    }
+  }
+  // Runs in the click/change itself, so the browser allows the new window.
+  commentaryPictureModeSelect?.addEventListener('change', () => setCommentaryPictureMode(commentaryPictureModeSelect.value));
+
+  // Shortcuts for On Air A/B (toggle) and Cough (hold), set in the shortcut
+  // settings like the target shortcuts.
+  function commentaryHotkeyDescriptors() {
+    if (!commentaryActive()) return [];
+    const outputs = commentaryView.state()?.outputs || {};
+    const list = [];
+    for (const output of ['a', 'b']) {
+      if (outputs[output] && !outputs[output].available) continue;
+      list.push({
+        identity: `commentary:${output}`,
+        kind: 'commentary',
+        label: outputs[output]?.label || `On Air ${output.toUpperCase()}`,
+        kindLabel: 'On Air',
+      });
+    }
+    list.push({ identity: 'commentary:cough', kind: 'commentary', label: 'Cough', kindLabel: 'Commentary' });
+    return list;
+  }
+
+  function handleCommentaryHotkey(identity, pressed) {
+    const action = String(identity || '').replace(/^commentary:/, '');
+    if (action === 'cough') {
+      sendCommentaryIntent({ type: 'cough', active: pressed });
+      document.getElementById('commentary-cough')?.classList.toggle('pressed', pressed);
+    } else if (pressed && (action === 'a' || action === 'b')) {
+      sendCommentaryIntent({ type: 'toggle', output: action });
+    }
+  }
+
   // Commentary mode: REPLY takes the last slot of the target list instead of
   // its own bar. The list is rebuilt on every render, so this runs after each.
   function placeCommentaryReply() {
@@ -4071,6 +4122,12 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!commentaryView) return;
     const active = Boolean(config?.enabled) && session?.kind === 'user';
     commentaryView.apply(active ? config : { enabled: false });
+    const floatingSetting = document.getElementById('commentary-floating-setting');
+    if (floatingSetting) floatingSetting.hidden = !active;
+    // A config update must not close an open separate window.
+    if (!active) commentaryView.setPictureMode('docked');
+    if (commentaryPictureModeSelect) commentaryPictureModeSelect.value = commentaryView.pictureMode();
+    refreshTargetHotkeyUi();
     feedVideo.setCamera(active && config.camFeedId != null ? savedCommentaryCamera() : '');
     syncCommentaryCameraBox(active ? savedCommentaryCamera() : '');
     refreshCommentaryCameraSelect().catch(() => {});
@@ -8733,9 +8790,18 @@ function sizeCommentaryTargetList(list, targetEls) {
   const stage = document.getElementById('commentary-stage');
   const buttons = stage?.querySelector('.commentary-buttons');
   // On narrow screens the comm cam sits under the picture and needs room too.
-  const cam = document.getElementById('commentary-cam');
-  const camBelow = window.innerWidth <= 640 && cam && cam.offsetParent ? cam.offsetHeight + 8 : 0;
-  const stageMinimum = stage ? stage.clientWidth * 9 / 16 + camBelow + (buttons?.offsetHeight || 0) + 24 : appHeight;
+  const side = document.getElementById('commentary-side');
+  const sideVisible = Boolean(side && side.offsetParent);
+  const floatingPicture = Boolean(document.querySelector('.commentary-picture-area.floating'));
+  const tiles = side ? [...side.children].filter(tile => tile.offsetParent).length : 0;
+  let pictureMinimum;
+  if (floatingPicture) {
+    pictureMinimum = tiles ? (stage.clientWidth - (tiles - 1) * 8) / tiles * 9 / 16 : 0;
+  } else {
+    const sideBelow = window.innerWidth <= 640 && sideVisible ? side.offsetHeight + 8 : 0;
+    pictureMinimum = (stage?.clientWidth || 0) * 9 / 16 + sideBelow;
+  }
+  const stageMinimum = stage ? pictureMinimum + (buttons?.offsetHeight || 0) + 24 : appHeight;
   const cap = Math.max(80, Math.floor(appHeight * COMMENTARY_TARGETS_MAX_SHARE), Math.floor(appHeight - stageMinimum));
   const height = Math.min(natural, cap);
   list.style.height = `${height}px`;
@@ -9078,6 +9144,8 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
       label: 'Reply',
       kindLabel: 'Action',
     }];
+
+    descriptors.push(...commentaryHotkeyDescriptors());
 
     if (!Array.isArray(cachedOperatorTargets)) {
       return descriptors;
@@ -9545,6 +9613,7 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
     let defaultIndex = 0;
     descriptors.forEach((descriptor) => {
       if (targetHotkeysByTarget.has(descriptor.identity)) return;
+      if (descriptor.kind === 'commentary') return; // only shortcuts set by the user
       if (descriptor.kind === 'reply' || descriptor.kind === 'main') {
         if (claimedBindingIds.has(DEFAULT_REPLY_HOTKEY_BINDING.id)) {
           const existing = targetHotkeys.get(DEFAULT_REPLY_HOTKEY_BINDING.id);
@@ -12956,6 +13025,12 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
     if (!assignment) return;
     const bindingId = assignment.binding?.id || null;
     if (!bindingId || pressedHotkeyBindings.has(bindingId)) return;
+    if (assignment.kind === 'commentary') {
+      pressedHotkeyBindings.add(bindingId);
+      e.preventDefault();
+      handleCommentaryHotkey(assignment.identity, true);
+      return;
+    }
     const talkTarget = resolveHotkeyAssignmentTarget(assignment);
     if (!talkTarget) return;
 
@@ -12976,6 +13051,11 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
     const bindingId = assignment.binding?.id || null;
     if (!bindingId || !pressedHotkeyBindings.has(bindingId)) return;
     pressedHotkeyBindings.delete(bindingId);
+    if (assignment.kind === 'commentary') {
+      e.preventDefault();
+      handleCommentaryHotkey(assignment.identity, false);
+      return;
+    }
     setHotkeyAssignmentActiveState(assignment, false);
     e.preventDefault();
     const talkInputKey = `hotkey:${bindingId}`;

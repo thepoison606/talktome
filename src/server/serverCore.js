@@ -2819,6 +2819,7 @@ function buildCommentaryClientConfig(peer) {
   return {
     enabled: true,
     pictureFeedId: config.pictureFeedId,
+    extraFeedId: config.extraFeedId,
     camFeedId: config.camFeedId,
     camAudio: config.camAudio,
     camVideoAllowed: config.camFeedId != null && feedVideoAllowed(config.camFeedId),

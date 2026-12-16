@@ -2574,56 +2574,96 @@
         clip-path: inset(50%);
         white-space: nowrap;
       }
-      /* Comm cam column right of the picture. It carries the user's normal
-         Talktome tally (red = program, green = preview). */
-      .commentary-cam {
+      /* Side column right of the picture: the extra feed above the comm cam,
+         both 16:9 tiles of the same size. The comm cam carries the user's
+         normal Talktome tally (red = program, green = preview). */
+      .commentary-side {
         flex: none;
-        display: grid;
-        gap: 4px;
-        width: clamp(140px, 22cqw, 380px);
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+        width: min(clamp(140px, 22cqw, 380px), calc(100cqh * 16 / 9));
       }
-      .commentary-picture-area:has(> .commentary-cam:not([hidden]):not(.no-camera):not(:has(> video[hidden]))) .commentary-picture {
-        --comm-cam-space: calc(clamp(140px, 22cqw, 380px) + 0.5rem);
+      .commentary-picture-area.has-extra.has-cam .commentary-side {
+        width: min(clamp(140px, 22cqw, 380px), calc((100cqh - 0.5rem) * 8 / 9));
       }
-      /* Only while the camera actually sends (the preview is shown). */
-      .commentary-cam[hidden],
-      .commentary-cam.no-camera,
-      .commentary-cam:has(> video[hidden]) { display: none; }
-      .commentary-cam video {
+      .commentary-side[hidden],
+      .commentary-tile[hidden] { display: none; }
+      .commentary-tile {
+        position: relative;
+        flex: none;
         width: 100%;
         aspect-ratio: 16 / 9;
+        background: #000;
+        border-radius: 8px;
+        overflow: hidden;
+      }
+      .commentary-picture-area.has-side .commentary-picture {
+        --comm-cam-space: calc(min(clamp(140px, 22cqw, 380px), calc(100cqh * 16 / 9)) + 0.5rem);
+      }
+      .commentary-picture-area.has-side.has-extra.has-cam .commentary-picture {
+        --comm-cam-space: calc(min(clamp(140px, 22cqw, 380px), calc((100cqh - 0.5rem) * 8 / 9)) + 0.5rem);
+      }
+      .commentary-extra .feed-video-panel {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        max-height: none;
+        margin: 0;
+        padding: 0;
+      }
+      .commentary-extra .feed-video-panel video {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+      }
+      .commentary-cam #feed-video-preview {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        max-width: none;
+        max-height: none;
+        margin: 0;
+        box-sizing: border-box;
         object-fit: cover;
         border: 4px solid rgba(148, 163, 184, 0.35);
         border-radius: 8px;
         background: #1b2333;
       }
-      body.commentary-mode.cut-camera .commentary-cam video { border-color: #e00000; }
-      body.commentary-mode.preview-camera .commentary-cam video { border-color: #00875a; }
-      /* Narrow screens: the comm cam goes under the picture, right-aligned.
-         (A media query: the area cannot query its own container size.) */
+      body.commentary-mode.cut-camera .commentary-cam #feed-video-preview { border-color: #e00000; }
+      body.commentary-mode.preview-camera .commentary-cam #feed-video-preview { border-color: #00875a; }
+      /* Picture in a separate window: the extra feed and the comm cam share
+         the area side by side. */
+      .commentary-picture-area.floating .commentary-side {
+        flex-direction: row;
+        align-items: flex-end;
+        justify-content: center;
+        width: 100%;
+        height: 100%;
+      }
+      .commentary-picture-area.floating .commentary-tile {
+        width: min(100cqw, calc(100cqh * 16 / 9));
+      }
+      .commentary-picture-area.floating.has-extra.has-cam .commentary-tile {
+        width: min(calc((100cqw - 0.5rem) / 2), calc(100cqh * 16 / 9));
+      }
+      /* Narrow screens: the side tiles go under the picture, side by side. */
       @media (max-width: 640px) {
-        .commentary-picture-area { flex-direction: column; align-items: center; justify-content: flex-end; }
-        .commentary-picture-area:has(> .commentary-cam:not([hidden]):not(.no-camera):not(:has(> video[hidden]))) .commentary-picture {
+        .commentary-picture-area:not(.floating) { flex-direction: column; align-items: center; justify-content: flex-end; }
+        .commentary-picture-area:not(.floating) .commentary-side { flex-direction: row; justify-content: flex-end; width: 100%; }
+        .commentary-picture-area:not(.floating) .commentary-tile { width: 45cqw; }
+        .commentary-picture-area.has-side:not(.floating) .commentary-picture {
           --comm-cam-space: 0px;
           width: min(100cqw, calc((100cqh - 28cqw - 3rem) * 16 / 9));
         }
-        .commentary-cam { width: 45cqw; align-self: flex-end; }
       }
       /* In commentary mode the tally is shown on the comm cam only, not
          around the whole screen. */
       body.commentary-mode::after { border-color: transparent !important; }
       html:has(> body.commentary-mode),
       body.commentary-mode { background-color: #0b1120 !important; }
-      .commentary-cam button,
-      .commentary-cam [role="status"] {
-        padding: 3px 6px;
-        border: 1px solid rgba(148, 163, 184, 0.4);
-        border-radius: 5px;
-        background: rgba(2, 6, 23, 0.75);
-        color: #e2e8f0;
-        font-size: 0.75rem;
-        overflow-wrap: anywhere;
-      }
       .commentary-buttons {
         flex: none;
         display: grid;
@@ -2840,6 +2880,14 @@
                 <label for="commentary-camera-select">Camera</label>
                 <select id="commentary-camera-select">
                   <option value="">Off</option>
+                </select>
+              </div>
+              <div id="commentary-floating-setting" class="device-selector device-selector--inline" hidden
+                title="Separate window: its own browser window, e.g. for another screen. Double-click the picture to open it; closing it brings the picture back.">
+                <label for="commentary-picture-mode">Main picture</label>
+                <select id="commentary-picture-mode">
+                  <option value="docked">Docked</option>
+                  <option value="window">Separate window</option>
                 </select>
               </div>
               <div id="output-device-selector" class="device-selector" hidden>

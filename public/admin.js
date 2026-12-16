@@ -2488,13 +2488,14 @@ function isBridgeManagedMatrixTarget(user, targetType, targetId) {
 
 function bridgeManagedMatrixHint(label, kind = 'bridge') {
   return kind === 'commentary'
-    ? `${label} — Picture feed of the commentary position. Click to open the user.`
+    ? `${label} — Feed of the commentary position. Click to open the user.`
     : `${label} — Configured by Bridge. Click to open Bridge configuration.`;
 }
 
 function isCommentaryManagedMatrixTarget(user, targetType, targetId) {
   return Boolean(targetType === 'feed' && Number(user?.commentary_enabled)
-    && user.commentary_picture_feed_id != null && Number(user.commentary_picture_feed_id) === Number(targetId));
+    && [user.commentary_picture_feed_id, user.commentary_extra_feed_id]
+      .some(feedId => feedId != null && Number(feedId) === Number(targetId)));
 }
 
 async function openMatrixBridgeConfiguration(toggle, forcedEnabled = null) {

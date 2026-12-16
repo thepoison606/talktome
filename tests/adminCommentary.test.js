@@ -47,7 +47,7 @@ test('read builds the API payload and validates On Air targets', () => {
     'commentary-onair-b-target-2': { value: '' }, 'commentary-onair-b-label-2': { value: '' }, 'commentary-allow-latch-2': { checked: false },
   };
   const payload = read(form(values), 2);
-  assert.deepEqual(payload, { enabled: true, pictureFeedId: 10, camFeedId: 11, camAudio: 'a', onAirATarget: { type: 'user', id: 3 },
+  assert.deepEqual(payload, { enabled: true, pictureFeedId: 10, extraFeedId: null, camFeedId: 11, camAudio: 'a', onAirATarget: { type: 'user', id: 3 },
     onAirALabel: 'SRF 1', onAirBTarget: null, onAirBLabel: '', allowLatch: false });
   assert.equal(catalogPatch(payload).commentary_onair_a_target, '{"type":"user","id":3}');
   assert.throws(() => read(form({ ...values, 'commentary-onair-a-target-2': { value: '' } }), 2), /On Air A/);

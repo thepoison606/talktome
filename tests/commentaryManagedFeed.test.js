@@ -32,6 +32,23 @@ test('the picture feed of a commentary position is a managed target, only inside
       // Like Bridge targets, it cannot be edited by hand.
       assert.throws(() => db.removeProductionTarget(withFeed, comm, 'feed', stadium), /commentary position/);
 
+      // The extra feed is managed too and must differ from the picture feed.
+      const extra = Number(db.createFeed('Extra', 'test-password'));
+      db.setProductionFeed(withFeed, extra);
+      db.updateUserCommentary(comm, { enabled: true, pictureFeedId: stadium, extraFeedId: extra, onAirATarget: { type: 'user', id: srf }, onAirALabel: 'SRF 1' });
+      assert.deepEqual(db.getProductionFeedIdsForUser(comm, withFeed), [stadium, extra].sort((a, b) => a - b));
+
+      // Backup and restore keep the whole commentary config.
+      const snapshot = db.exportDatabaseSnapshot();
+      db.updateUserCommentary(comm, { enabled: false });
+      db.importDatabaseSnapshot(snapshot);
+      const restored = db.getUserById(comm);
+      assert.equal(restored.commentary_enabled, 1);
+      assert.equal(restored.commentary_picture_feed_id, stadium);
+      assert.equal(restored.commentary_extra_feed_id, extra);
+      assert.equal(JSON.parse(restored.commentary_onair_a_target).id, srf);
+      assert.equal(restored.commentary_onair_a_label, 'SRF 1');
+
       db.updateUserCommentary(comm, { enabled: false, pictureFeedId: stadium });
       assert(!db.getProductionTargets(comm, withFeed).some(t => t.targetType === 'feed'), 'gone when commentary is off');
     `], { cwd: root, env: { ...process.env, TALKTOME_DATA_DIR: dir }, stdio: 'pipe' });

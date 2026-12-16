@@ -450,6 +450,7 @@ ensureColumn("feed_bridge_endpoints", "production_id", "INTEGER REFERENCES produ
 ensureColumn("user_bridge_endpoints", "audio_levels", "TEXT NOT NULL DEFAULT '{}'");
 ensureColumn("feed_bridge_endpoints", "audio_levels", "TEXT NOT NULL DEFAULT '{}'");
 ensureColumn("feed_bridge_endpoints", "video_source", "TEXT NOT NULL DEFAULT ''");
+ensureColumn("user_commentary", "extra_feed_id", "INTEGER REFERENCES feeds(id) ON DELETE SET NULL");
 
 // Bridge endpoints are global inputs/outputs. Production membership only
 // controls which browser clients can see and use the associated user/feed.

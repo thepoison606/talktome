@@ -1,4 +1,5 @@
-/* Browser client: commentary position view (picture, On Air A/B, Cough, comm cam). */
+/* Browser client: commentary position view (picture, extra feed, comm cam,
+   On Air A/B, Cough). */
 (function (root, factory) {
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.TalktomeCommentary = factory();
@@ -13,13 +14,34 @@
     return `${label} muted · ${state.mutedBy === 'intercom' ? 'intercom' : 'cough'}`;
   }
 
-  function createView({ doc = globalThis.document, feedVideo, onIntent = () => {}, onLayoutChange = () => {} } = {}) {
+  // Styles of the separate picture window (it has no page stylesheet).
+  const POPUP_CSS = `
+    html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+    [hidden] { display: none !important; }
+    .commentary-picture { position: relative; width: 100vw; height: 100vh; background: #000; }
+    .feed-video-panel { position: absolute; inset: 0; }
+    .feed-video-panel video { display: block; width: 100%; height: 100%; object-fit: contain; }
+    .feed-video-panel > span { position: absolute; inset: 0; display: grid; place-items: center;
+      color: #cbd5e1; font: 14px system-ui, sans-serif; pointer-events: none; }
+    .commentary-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  `;
+
+  function createView({
+    doc = globalThis.document, feedVideo, onIntent = () => {}, onLayoutChange = () => {},
+    onToggleWindow = () => {}, onModeChange = () => {},
+  } = {}) {
     const stage = doc.getElementById('commentary-stage');
+    const win = doc.defaultView || globalThis;
     let config = null;
     let state = null;
     let built = false;
-    let area, picture, status, camBox, buttons = {}, pinnedKey = null;
-    const moved = []; // camera controls borrowed from the feed banner
+    let mode = 'docked'; // 'docked' | 'window' (separate browser window)
+    let popup = null;
+    let popupTimer = null;
+    let area, picture, status, side, extra, camBox, buttons = {};
+    const pinned = { picture: null, extra: null };
+    const moved = []; // camera preview borrowed from the feed banner
+    let previewObserver = null;
 
     function el(tag, className, text) {
       const node = doc.createElement(tag);
@@ -37,13 +59,22 @@
       status = el('span', 'commentary-status', 'OFF AIR');
       status.id = 'commentary-status';
       status.setAttribute('role', 'status');
-      camBox = el('div', 'commentary-cam');
-      camBox.id = 'commentary-cam';
       picture.append(status);
-      // The area takes all free height; the picture is the largest 16:9 box
-      // that fits next to the comm cam column, so they never overlap.
+      // Double-click opens the picture in a separate window (a click is
+      // required for browsers to allow it).
+      picture.addEventListener('dblclick', () => { if (mode === 'docked') onToggleWindow(); });
+      // Right of the picture: the extra feed above the comm cam, same size.
+      extra = el('div', 'commentary-tile commentary-extra');
+      extra.id = 'commentary-extra';
+      camBox = el('div', 'commentary-tile commentary-cam');
+      camBox.id = 'commentary-cam';
+      side = el('div', 'commentary-side');
+      side.id = 'commentary-side';
+      side.append(extra, camBox);
+      // The area takes all free height. The picture is the largest 16:9 box
+      // that fits next to the side column, so nothing overlaps.
       area = el('div', 'commentary-picture-area');
-      area.append(picture, camBox);
+      area.append(picture, side);
       const row = el('div', 'commentary-buttons');
       for (const output of ['a', 'b']) {
         const button = el('button', 'commentary-btn commentary-onair');
@@ -85,19 +116,110 @@
       stage.append(area, row);
     }
 
-    // Moves the feed banner's camera controls into the stage (and back).
+    // The comm cam tile shows only while the camera sends (preview visible).
+    function syncLayout() {
+      if (!area) return;
+      const preview = moved[0]?.node;
+      const hasCam = Boolean(config?.camFeedId != null && preview && !preview.hidden);
+      const hasExtra = Boolean(config?.extraFeedId != null);
+      camBox.hidden = !hasCam;
+      extra.hidden = !hasExtra;
+      side.hidden = !hasCam && !hasExtra;
+      area.classList.toggle('has-cam', hasCam);
+      area.classList.toggle('has-extra', hasExtra);
+      area.classList.toggle('has-side', hasCam || hasExtra);
+      // The extra feed and comm cam share the area while the picture is in
+      // its separate window.
+      area.classList.toggle('floating', mode !== 'docked');
+      onLayoutChange();
+    }
+
+    // Moves the feed banner's camera preview into the comm cam tile (and back).
     function borrowCameraControls(active) {
       if (active && !moved.length) {
-        for (const id of ['feed-video-preview']) {
-          const node = doc.getElementById(id);
-          if (!node) continue;
+        const node = doc.getElementById('feed-video-preview');
+        if (node) {
           moved.push({ node, parent: node.parentNode, next: node.nextSibling });
           camBox.append(node);
+          if (typeof win.MutationObserver === 'function') {
+            previewObserver = new win.MutationObserver(syncLayout);
+            previewObserver.observe(node, { attributes: true, attributeFilter: ['hidden'] });
+          }
         }
       } else if (!active && moved.length) {
+        previewObserver?.disconnect();
+        previewObserver = null;
         for (const { node, parent, next } of moved.splice(0)) parent?.insertBefore(node, next);
       }
     }
+
+    function pin(slot, feedId, container) {
+      const key = feedId != null ? `feed-${feedId}` : null;
+      if (key === pinned[slot]) return;
+      if (pinned[slot]) feedVideo?.unpin(pinned[slot]);
+      pinned[slot] = key;
+      if (key) feedVideo?.pin(key, container);
+    }
+
+    function playPicture() {
+      // Moving a playing video element can pause it in some browsers.
+      picture.querySelector('video')?.play?.()?.catch?.(() => {});
+    }
+
+    function closePopup() {
+      if (popupTimer) clearInterval(popupTimer);
+      popupTimer = null;
+      const closing = popup;
+      popup = null;
+      if (closing && !closing.closed) { try { closing.close(); } catch {} }
+    }
+
+    // Separate browser window: can be moved to another screen. Must be
+    // called from a click (browsers block other pop-ups).
+    function openPictureWindow() {
+      const opened = win.open?.('', 'talktome-commentary-picture', 'popup=yes,width=1280,height=720');
+      if (!opened) return false;
+      popup = opened;
+      const pdoc = opened.document;
+      pdoc.title = 'Talktome · Picture';
+      const style = pdoc.createElement('style');
+      style.textContent = POPUP_CSS;
+      pdoc.head?.append(style);
+      pdoc.body.replaceChildren?.();
+      pdoc.body.append(picture);
+      pdoc.addEventListener?.('dblclick', () => {
+        if (pdoc.fullscreenElement) pdoc.exitFullscreen?.();
+        else pdoc.documentElement?.requestFullscreen?.()?.catch?.(() => {});
+      });
+      // Closing the window puts the picture back.
+      const closed = () => { if (popup === opened) setPictureMode('docked'); };
+      opened.addEventListener?.('pagehide', closed);
+      popupTimer = setInterval(() => { if (opened.closed) closed(); }, 1000);
+      return true;
+    }
+
+    function setPictureMode(next) {
+      const wanted = config && built && next === 'window' ? 'window' : 'docked';
+      if (wanted === mode) return mode;
+      if (mode === 'window') closePopup();
+      if (wanted === 'window' && !openPictureWindow()) {
+        // Pop-up blocked: stay docked.
+        area.prepend(picture);
+        mode = 'docked';
+      } else if (wanted === 'docked') {
+        area.prepend(picture);
+        mode = 'docked';
+      } else {
+        mode = 'window';
+      }
+      playPicture();
+      syncLayout();
+      onModeChange(mode);
+      return mode;
+    }
+
+    // Leaving the page closes the separate window.
+    win.addEventListener?.('pagehide', closePopup);
 
     function setState(next) {
       if (!config || !next) return;
@@ -124,9 +246,10 @@
       const active = Boolean(next?.enabled);
       if (!active) {
         if (!config) return;
+        setPictureMode('docked');
         config = null; state = null;
-        if (pinnedKey) feedVideo?.unpin(pinnedKey);
-        pinnedKey = null;
+        pin('picture', null);
+        pin('extra', null);
         borrowCameraControls(false);
         feedVideo?.setPublishFeed(null, false);
         if (stage) stage.hidden = true;
@@ -138,23 +261,20 @@
       config = next;
       stage.hidden = false;
       doc.body?.classList.add('commentary-mode');
-      const key = next.pictureFeedId != null ? `feed-${next.pictureFeedId}` : null;
-      if (key !== pinnedKey) {
-        if (pinnedKey) feedVideo?.unpin(pinnedKey);
-        pinnedKey = key;
-        if (key) feedVideo?.pin(key, picture);
-      }
-      picture.classList.toggle('no-picture', !key);
-      camBox.hidden = next.camFeedId == null;
+      pin('picture', next.pictureFeedId ?? null, picture);
+      pin('extra', next.extraFeedId ?? null, extra);
+      picture.classList.toggle('no-picture', next.pictureFeedId == null);
       borrowCameraControls(next.camFeedId != null);
       feedVideo?.setPublishFeed(next.camFeedId ?? null, next.camFeedId != null && next.camVideoAllowed === true);
       setState(next.state);
-      onLayoutChange();
+      syncLayout();
     }
 
     return {
       apply,
       setState,
+      setPictureMode,
+      pictureMode: () => mode,
       isActive: () => Boolean(config),
       allowLatch: () => Boolean(config?.allowLatch),
       config: () => config,
