@@ -154,7 +154,8 @@ test('the public Bridge certificate is applied only after confirmation and only 
     certificateAddress: {},
     certificateFingerprint: {},
     checkCertificateButton: { addEventListener() {} },
-    forgetCertificateButton: { addEventListener() {} },
+    forgetCertificateButton: { addEventListener(_, listener) { this.click = listener; } },
+    localTlsChoice: {},
     allowInsecureTlsInput: {},
     invoke: async (command, args) => {
       if (command === 'clear_bridge_presence_for_tls_change') return;
@@ -188,7 +189,19 @@ test('the public Bridge certificate is applied only after confirmation and only 
   assert.equal(ctx.bridgeTlsOptions(primary).trustedCertificate, certificate);
   assert.equal(ctx.bridgeTlsOptions(primary).allowInsecureTls, false);
   assert.equal(ctx.bridgeTlsOptions(other).trustedCertificate, null);
+  assert.equal(ctx.checkCertificateButton.hidden, true);
+  assert.equal(ctx.localTlsChoice.hidden, true);
+  assert.equal(ctx.forgetCertificateButton.hidden, false);
+  await ctx.checkBridgeCertificate();
+  assert.equal(dialog.open, false);
   assert.equal(reconnected, 1);
+
+  await ctx.forgetCertificateButton.click();
+  assert.equal(ctx.bridgeTlsOptions(primary).trustedCertificate, null);
+  assert.equal(ctx.checkCertificateButton.hidden, false);
+  assert.equal(ctx.localTlsChoice.hidden, false);
+  assert.equal(ctx.forgetCertificateButton.hidden, true);
+  assert.equal(reconnected, 2);
 });
 
 test('restarted native streams use fresh IDs so late events cannot affect the new connection', async () => {

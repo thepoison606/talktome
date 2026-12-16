@@ -18,6 +18,7 @@ const addPortButton = document.getElementById("add-port");
 const stopAllPortsButton = document.getElementById("stop-all-ports");
 const serverUrlInput = document.getElementById("server-url");
 const allowInsecureTlsInput = document.getElementById("allow-insecure-tls");
+const localTlsChoice = allowInsecureTlsInput.closest(".local-tls-choice");
 const checkCertificateButton = document.getElementById("check-server-certificate");
 const forgetCertificateButton = document.getElementById("forget-server-certificate");
 const certificateDialog = document.getElementById("server-certificate-dialog");
@@ -533,13 +534,16 @@ function loadBridgeTlsChoice() {
   const https = serverUrl.startsWith("https:");
   allowInsecureTlsInput.checked = allowInsecureTls;
   allowInsecureTlsInput.disabled = !https || Boolean(trustedCertificate);
+  localTlsChoice.hidden = Boolean(trustedCertificate);
+  checkCertificateButton.hidden = Boolean(trustedCertificate);
   checkCertificateButton.disabled = !invoke || !https || certificateProbeRunning;
   forgetCertificateButton.hidden = !trustedCertificate;
 }
 
 async function checkBridgeCertificate() {
   const serverUrl = credentialServer();
-  if (!invoke || !serverUrl.startsWith("https:") || certificateProbeRunning || certificateDialog.open) return;
+  if (!invoke || !serverUrl.startsWith("https:") || certificateProbeRunning || certificateDialog.open
+    || bridgeTlsOptions(serverUrl).trustedCertificate) return;
   certificateProbeRunning = true;
   loadBridgeTlsChoice();
   try {

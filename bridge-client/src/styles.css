@@ -897,6 +897,7 @@ ul {
 }
 
 .local-tls-choice { white-space: normal; }
+.local-tls-choice[hidden] { display: none; }
 
 .server-certificate-dialog {
   max-width: min(28rem, calc(100vw - 2rem));
