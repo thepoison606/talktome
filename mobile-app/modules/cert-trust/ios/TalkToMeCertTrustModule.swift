@@ -25,6 +25,15 @@ public final class TalkToMeCertTrustModule: Module {
     AsyncFunction("probe") { (url: String) -> [String: String] in
       try await probeCertificate(url: url)
     }
+
+    AsyncFunction("isSystemTrusted") { (url: String) -> Bool in
+      guard let target = URL(string: url), target.scheme == "https",
+            let host = target.host, let probe = try? await probeCertificate(url: url),
+            let checkedHost = probe["hostname"] else { return false }
+      let brackets = CharacterSet(charactersIn: "[]")
+      return probe["systemTrusted"] == "true" &&
+        checkedHost.trimmingCharacters(in: brackets).lowercased() == host.trimmingCharacters(in: brackets).lowercased()
+    }
   }
 }
 
@@ -59,6 +68,12 @@ private func probeCertificate(url: String) async throws -> [String: String] {
   if let issuer = delegate.issuer {
     result["issuer"] = issuer
   }
+  if delegate.expired {
+    result["expired"] = "true"
+  }
+  if delegate.systemTrusted {
+    result["systemTrusted"] = "true"
+  }
   return result
 }
 
@@ -66,6 +81,8 @@ private final class ProbeDelegate: NSObject, URLSessionTaskDelegate {
   var hostname: String?
   var sha256: String?
   var issuer: String?
+  var expired = false
+  var systemTrusted = false
 
   func urlSession(
     _ session: URLSession,
@@ -93,11 +110,27 @@ private final class ProbeDelegate: NSObject, URLSessionTaskDelegate {
       hostname = challenge.protectionSpace.host
       sha256 = sha256OfTrust(trust)
       issuer = issuerOfTrust(trust)
+      var error: CFError?
+      systemTrusted = SecTrustEvaluateWithError(trust, &error)
+      let expirationError = error.map { CFErrorGetCode($0) == Int(errSecCertificateExpired) } == true
+      expired = !systemTrusted && (expirationError || hasExpiredLeaf(trust))
       completionHandler(.cancelAuthenticationChallenge, nil)
       return
     }
     completionHandler(.performDefaultHandling, nil)
   }
+}
+
+private func hasExpiredLeaf(_ trust: SecTrust) -> Bool {
+  if #available(iOS 18.0, *),
+     let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+     let leaf = chain.first,
+     let expiration = SecCertificateCopyNotValidAfterDate(leaf),
+     CFDateGetAbsoluteTime(expiration) < CFAbsoluteTimeGetCurrent() {
+    return true
+  }
+
+  return false
 }
 
 private func sha256OfTrust(_ trust: SecTrust) -> String? {

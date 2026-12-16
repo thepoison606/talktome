@@ -2,7 +2,7 @@ import { AppState, Platform } from 'react-native';
 
 import { ApiClient } from '../auth/apiClient';
 import { SESSION_COOKIE_NAME, sessionCookie, type CookieMap } from '../auth/cookieJar';
-import { InvalidCredentialsError, SessionConflictError, SessionCookieUnavailableError, TlsUntrustedError } from '../auth/errors';
+import { InvalidCredentialsError, SessionConflictError, SessionCookieUnavailableError, TlsCertificateExpiredError, TlsUntrustedError } from '../auth/errors';
 import { HttpRequestTimeoutError, TalkToMeHttp } from '../auth/http';
 import { LocalNetworkUnavailableError } from '../auth/localNetworkRetry';
 import { hasSessionCookie, readNativeCookies } from '../auth/nativeCookies';
@@ -17,6 +17,7 @@ import {
   parseProductions,
   talkTargetIdentity,
   type ActiveProducer,
+  type LoginOptions,
   type OperatorIdentity,
   type Production,
   type TargetAudioPreference,
@@ -25,9 +26,10 @@ import {
 import { audioSessionAvailable, playConnectionCue } from '../audio/session';
 import { hasSystemRoutePicker } from '../audio/routes';
 import { parseServerAddress } from '../servers/parseServerAddress';
-import { looksLikeTlsFailure } from '../servers/tlsFailure';
+import { isExpiredCertificateError, looksLikeTlsFailure } from '../servers/tlsFailure';
 import { pinMatches } from '../servers/tlsPins';
 import {
+  forgetTlsPinIfSystemTrusted,
   hydrateTlsPins,
   probeServerCertificate,
   rememberTlsPin,
@@ -278,16 +280,21 @@ export class SessionController {
       useSessionStore.setState({ loginOptions: null });
       return;
     }
+    let loginOptions: LoginOptions = { guestLogin: { enabled: false, label: 'Guest' }, sso: { enabled: false } };
     try {
-      this.prepareHttp(serverAddress);
-      const loginOptions = await this.api?.loginOptions();
-      useSessionStore.setState({
-        loginOptions: loginOptions ?? { guestLogin: { enabled: false, label: 'Guest' }, sso: { enabled: false } },
+      // Input-driven lookups can overlap a login and must not replace its HTTP client or cookies.
+      const { baseUrl } = parseServerAddress(serverAddress);
+      const http = new TalkToMeHttp({
+        baseUrl,
+        retryLocalNetworkErrors: Platform.OS === 'ios',
+        getCookies: () => ({}),
+        setCookies: () => {},
       });
-    } catch {
-      useSessionStore.setState({
-        loginOptions: { guestLogin: { enabled: false, label: 'Guest' }, sso: { enabled: false } },
-      });
+      loginOptions = await new ApiClient(http).loginOptions();
+    } catch {}
+
+    if (useSessionStore.getState().serverAddress === serverAddress) {
+      useSessionStore.setState({ loginOptions });
     }
   }
 
@@ -1286,6 +1293,12 @@ export class SessionController {
     const server = new URL(parseServerAddress(serverAddress).baseUrl);
     const attempt = this.profileAttempt;
     const api = this.requireApi();
+    const savedPin = storedPinForHost(server.hostname);
+    if (savedPin) {
+      await forgetTlsPinIfSystemTrusted(server, savedPin, attempt?.signal);
+      if (attempt?.signal.aborted) return;
+      if (this.api !== api) throw new TlsUntrustedError();
+    }
     try {
       const health = await api.health();
       this.serverAppVersion = health.appVersion;
@@ -1293,20 +1306,29 @@ export class SessionController {
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') throw error;
       if (error instanceof LocalNetworkUnavailableError || error instanceof HttpRequestTimeoutError) throw error;
-      if (!looksLikeTlsFailure(error)) {
+      if (isExpiredCertificateError(error)) throw new TlsCertificateExpiredError();
+
+      // Some fetch implementations report a TLS rejection as a generic network failure.
+      const tlsFailure = looksLikeTlsFailure(error);
+      const ambiguousFailure = error instanceof Error && /^(?:Network request failed|fetch failed|(?:fetch failed: .*?: )?Chain validation failed\.?)$/i.test(error.message);
+      const probe = tlsFailure || ambiguousFailure ? await probeServerCertificate(server.origin) : null;
+      if (attempt?.signal.aborted) return;
+      if (this.api !== api) throw error;
+
+      const matchingProbe = probe && sameTlsHostname(probe.hostname, server.hostname) &&
+        useSessionStore.getState().serverAddress === serverAddress ? probe : null;
+      if (matchingProbe?.expired) throw new TlsCertificateExpiredError();
+
+      if (!tlsFailure) {
         useSessionStore.setState({
           statusMessage: 'Health check failed; trying login anyway.',
         });
         return;
       }
 
-      const probe = await probeServerCertificate(server.origin);
-      if (attempt?.signal.aborted) return;
-      if (this.api !== api) throw new TlsUntrustedError();
-
-      if (probe && sameTlsHostname(probe.hostname, server.hostname) && useSessionStore.getState().serverAddress === serverAddress) {
-        const known = storedPinForHost(probe.hostname);
-        if (pinMatches(known, probe.sha256)) {
+      if (matchingProbe) {
+        const known = storedPinForHost(matchingProbe.hostname);
+        if (pinMatches(known, matchingProbe.sha256)) {
           useSessionStore.setState({
             statusMessage: 'Health check failed; pinned certificate is already trusted. Trying login.',
           });
@@ -1315,7 +1337,7 @@ export class SessionController {
         this.certificateRetry = retry;
         useSessionStore.setState({
           status: 'idle',
-          pendingCertificate: { ...probe, serverAddress },
+          pendingCertificate: { ...matchingProbe, serverAddress },
           error: null,
           statusMessage: 'This certificate is not in the system trust store.',
         });

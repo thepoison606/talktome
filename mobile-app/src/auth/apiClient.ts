@@ -49,7 +49,7 @@ export class ApiClient {
   }
 
   async loginOptions(): Promise<LoginOptions> {
-    const response = await this.http.request('/login/options');
+    const response = await this.http.request('/login/options', { credentials: 'omit' });
     if (!response.ok) {
       return { guestLogin: { enabled: false, label: 'Guest' }, sso: { enabled: false } };
     }
