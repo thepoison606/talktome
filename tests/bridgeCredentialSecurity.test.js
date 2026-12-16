@@ -159,7 +159,10 @@ test('Bridge prompts once until settings are submitted again and trusts only a c
     pendingCertificate: null,
     certificateDialog: dialog,
     certificateAddress: {},
-    certificateFingerprint: {},
+    certificateFingerprint: {
+      replaceChildren(...nodes) { this.textContent = nodes.filter(node => typeof node === 'string').join(''); },
+    },
+    document: { createElement: tag => ({ tag }) },
     forgetCertificateButton: { addEventListener(_, listener) { this.click = listener; } },
     localTlsChoice: {},
     allowInsecureTlsInput: {},

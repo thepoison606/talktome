@@ -27,6 +27,12 @@
               <span class="switch-track" aria-hidden="true"></span>
               <span class="switch-label">Run at login</span>
             </label>
+            <label class="switch-row local-tls-choice" title="Disables certificate verification only for this local HTTPS server.">
+              <input id="allow-insecure-tls" type="checkbox" role="switch" aria-label="Allow untrusted TLS for this local server" />
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-label">Allow untrusted TLS</span>
+            </label>
+            <button id="forget-server-certificate" type="button" hidden>Forget trusted certificate</button>
           </div>
           <small id="bridge-app-version" class="bridge-app-version" aria-label="Bridge version">-</small>
         </div>
@@ -43,14 +49,6 @@
             <span>Bridge name</span>
             <input id="bridge-name" type="text" autocomplete="off" />
           </label>
-        </div>
-        <div class="server-tls-controls">
-          <label class="switch-row local-tls-choice" title="Disables certificate verification only for this local HTTPS server. Leave off for trusted certificates.">
-            <input id="allow-insecure-tls" type="checkbox" role="switch" />
-            <span class="switch-track" aria-hidden="true"></span>
-            <span class="switch-label">Allow untrusted TLS for this local server</span>
-          </label>
-          <button id="forget-server-certificate" type="button" hidden>Forget trusted certificate</button>
         </div>
         <div class="network-audio-runtime-row" id="ndi-runtime" data-state="checking">
           <span class="network-audio-runtime-dot" aria-hidden="true"></span>
@@ -90,12 +88,17 @@
       </section>
 
     </main>
-    <dialog id="server-certificate-dialog" class="server-certificate-dialog" aria-labelledby="server-certificate-title">
+    <dialog id="server-certificate-dialog" class="server-certificate-dialog" aria-labelledby="server-certificate-title" aria-describedby="server-certificate-instructions">
       <form method="dialog">
-        <h2 id="server-certificate-title">Trust this server certificate?</h2>
-        <p id="server-certificate-address"></p>
-        <p>Compare the SHA-256 fingerprint with the one supplied by your server administrator.</p>
-        <code id="server-certificate-fingerprint"></code>
+        <header class="server-certificate-heading">
+          <h2 id="server-certificate-title">Trust this server certificate?</h2>
+          <p id="server-certificate-address"></p>
+        </header>
+        <p id="server-certificate-instructions">Compare the fingerprint below with the one from your server administrator.</p>
+        <div class="server-certificate-details">
+          <span>SHA-256 fingerprint</span>
+          <code id="server-certificate-fingerprint"></code>
+        </div>
         <div class="server-certificate-actions">
           <button value="cancel" autofocus>Cancel</button>
           <button value="trust">Trust and reconnect</button>

@@ -550,7 +550,11 @@ async function offerBridgeCertificate(error, serverUrl, revision) {
     if (serverUrl !== credentialServer() || revision !== certificatePromptRevision) return;
     pendingCertificate = { serverUrl, certificate: probe.certificate };
     certificateAddress.textContent = serverUrl;
-    certificateFingerprint.textContent = probe.sha256.match(/.{2}/g).join(":").toUpperCase();
+    const groups = probe.sha256.toUpperCase().match(/.{16}/g);
+    const fingerprint = groups.map(group => group.match(/.{2}/g).join(":"));
+    certificateFingerprint.replaceChildren(...fingerprint.flatMap((group, index) =>
+      index ? [":", document.createElement("wbr"), group] : [group]
+    ));
     certificateDialog.returnValue = "";
     certificateDialog.showModal();
   } catch (probeError) {
