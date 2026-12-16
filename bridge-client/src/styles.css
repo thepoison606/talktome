@@ -218,6 +218,7 @@ h3 {
 }
 
 .server-grid,
+.server-tls-controls,
 .network-audio-runtime-row {
   --bridge-name-column-width: max(10.5rem, calc((100% - 1.3rem) / 3.5));
 }
@@ -888,15 +889,20 @@ ul {
 .managed-port-card [data-video-status][hidden] { display: none; }
 
 .server-tls-controls {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) var(--bridge-name-column-width);
   align-items: center;
-  gap: 0.5rem;
+  gap: 0.65rem;
   margin-top: 0.65rem;
   font-size: 0.8rem;
 }
 
-.local-tls-choice { white-space: normal; }
+.local-tls-choice {
+  grid-column: 1 / -1;
+  white-space: normal;
+}
+
+#forget-server-certificate { grid-column: 2; }
 .local-tls-choice[hidden] { display: none; }
 
 .server-certificate-dialog {

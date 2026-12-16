@@ -135,73 +135,93 @@ test('changing the TLS choice stops existing native streams before applying new 
   assert.equal(ctx.managedEventStreamsNeedRestart, true);
 });
 
-test('the public Bridge certificate is applied only after confirmation and only for that server', async () => {
+test('Bridge prompts once until settings are submitted again and trusts only a confirmed certificate', async () => {
   const source = fs.readFileSync(require.resolve('../bridge-client/src/app.js'), 'utf8');
   const primary = 'https://203.0.113.12:8443';
   const other = 'https://203.0.113.12:443';
   const certificate = 'aabb';
+  const tlsError = 'TLS certificate verification failed: UnknownIssuer';
   let server = primary;
-  let reconnected = 0;
+  let probes = 0;
+  let reconnects = 0;
   const localStorage = storage();
   localStorage.setItem = (key, value) => localStorage.values.set(key, value);
   const dialog = { open: false, showModal() { this.open = true; }, addEventListener(_, listener) { this.close = listener; } };
   const ctx = vm.createContext({
     localStorage,
     credentialServer: () => server,
-    certificateProbeRunning: false,
+    certificatePromptRevision: 0,
+    certificatePromptServer: '',
     pendingCertificate: null,
     certificateDialog: dialog,
     certificateAddress: {},
     certificateFingerprint: {},
-    checkCertificateButton: { addEventListener() {} },
     forgetCertificateButton: { addEventListener(_, listener) { this.click = listener; } },
     localTlsChoice: {},
     allowInsecureTlsInput: {},
+    serverUrlInput: {},
+    apiKeyInput: {},
     invoke: async (command, args) => {
       if (command === 'clear_bridge_presence_for_tls_change') return;
       assert.equal(command, 'probe_bridge_certificate');
       assert.deepEqual({ ...args }, { serverUrl: primary });
+      probes += 1;
       return { certificate, sha256: '10'.repeat(32) };
     },
     managedSessions: new Map(),
     managedEventStreamsNeedRestart: false,
     stopManagedEventStream: () => {},
-    scheduleBridgeSettingsApply: () => { reconnected++; },
+    scheduleBridgeSettingsApply: () => { reconnects += 1; },
   });
   vm.runInContext(source.slice(source.indexOf('function trustedCertificateKey('), source.indexOf('function getBridgeCredential(')), ctx);
-  vm.runInContext(source.slice(source.indexOf('checkCertificateButton.addEventListener('), source.indexOf('allowInsecureTlsInput.addEventListener("change"')), ctx);
+  vm.runInContext(source.slice(source.indexOf('certificateDialog.addEventListener("close"'), source.indexOf('allowInsecureTlsInput.addEventListener("change"')), ctx);
 
-  await ctx.checkBridgeCertificate();
+  await ctx.offerBridgeCertificate('Unauthorized', primary, 0);
+  assert.equal(probes, 0);
+  await ctx.offerBridgeCertificate(tlsError, primary, 0);
   assert.equal(ctx.certificateFingerprint.textContent, Array(32).fill('10').join(':'));
   assert.equal(ctx.bridgeTlsOptions().trustedCertificate, null);
+
+  dialog.open = false;
+  dialog.returnValue = 'cancel';
+  await dialog.close();
+  await ctx.offerBridgeCertificate(tlsError, primary, 0);
+  assert.equal(dialog.open, false);
+  assert.equal(probes, 1);
+
+  ctx.submitBridgeConnectionSettings(ctx.apiKeyInput);
+  await ctx.offerBridgeCertificate(tlsError, primary, 0);
+  assert.equal(dialog.open, false);
+  await ctx.offerBridgeCertificate(tlsError, primary, 1);
+  assert.equal(dialog.open, true);
+
   dialog.open = false;
   dialog.returnValue = 'trust';
   server = other;
   await dialog.close();
   assert.equal(ctx.bridgeTlsOptions(primary).trustedCertificate, null);
-  assert.equal(reconnected, 0);
 
   server = primary;
-  await ctx.checkBridgeCertificate();
+  ctx.submitBridgeConnectionSettings(ctx.serverUrlInput);
+  await ctx.offerBridgeCertificate(tlsError, primary, 2);
   dialog.open = false;
   dialog.returnValue = 'trust';
   await dialog.close();
   assert.equal(ctx.bridgeTlsOptions(primary).trustedCertificate, certificate);
   assert.equal(ctx.bridgeTlsOptions(primary).allowInsecureTls, false);
   assert.equal(ctx.bridgeTlsOptions(other).trustedCertificate, null);
-  assert.equal(ctx.checkCertificateButton.hidden, true);
   assert.equal(ctx.localTlsChoice.hidden, true);
   assert.equal(ctx.forgetCertificateButton.hidden, false);
-  await ctx.checkBridgeCertificate();
-  assert.equal(dialog.open, false);
-  assert.equal(reconnected, 1);
+  assert.equal(reconnects, 3);
 
   await ctx.forgetCertificateButton.click();
   assert.equal(ctx.bridgeTlsOptions(primary).trustedCertificate, null);
-  assert.equal(ctx.checkCertificateButton.hidden, false);
   assert.equal(ctx.localTlsChoice.hidden, false);
   assert.equal(ctx.forgetCertificateButton.hidden, true);
-  assert.equal(reconnected, 2);
+  await ctx.offerBridgeCertificate(tlsError, primary, 3);
+  assert.equal(dialog.open, false);
+  assert.equal(probes, 3);
+  assert.equal(reconnects, 4);
 });
 
 test('restarted native streams use fresh IDs so late events cannot affect the new connection', async () => {
