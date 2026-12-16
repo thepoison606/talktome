@@ -18,6 +18,11 @@ const addPortButton = document.getElementById("add-port");
 const stopAllPortsButton = document.getElementById("stop-all-ports");
 const serverUrlInput = document.getElementById("server-url");
 const allowInsecureTlsInput = document.getElementById("allow-insecure-tls");
+const localTlsChoice = allowInsecureTlsInput.closest(".local-tls-choice");
+const forgetCertificateButton = document.getElementById("forget-server-certificate");
+const certificateDialog = document.getElementById("server-certificate-dialog");
+const certificateAddress = document.getElementById("server-certificate-address");
+const certificateFingerprint = document.getElementById("server-certificate-fingerprint");
 const apiKeyInput = document.getElementById("api-key");
 const bridgeNameInput = document.getElementById("bridge-name");
 const announceStatus = document.getElementById("announce-status");
@@ -58,6 +63,9 @@ const STORAGE_KEYS = {
 const bridgeCredentials = createCredentialStore(invoke, localStorage, STORAGE_KEYS);
 let credentialInputServer = "";
 let managedEventStreamsNeedRestart = false;
+let pendingCertificate = null;
+let certificatePromptRevision = 0;
+let certificatePromptServer = "";
 let nextManagedEventStreamVersion = 0;
 
 const MANAGED_EVENT_FALLBACK_POLL_MS = 250;
@@ -498,12 +506,69 @@ function audioDeviceSnapshotSignature(snapshot) {
   });
 }
 
-function bridgeAllowsUntrustedTls() {
-  return credentialServer().startsWith("https:") && allowInsecureTlsInput.checked;
+function trustedCertificateKey(serverUrl) {
+  return `talktome:bridge-trusted-certificate:${serverUrl}`;
+}
+
+function bridgeTlsOptions(serverUrl = credentialServer()) {
+  const https = serverUrl.startsWith("https:");
+  const trustedCertificate = https ? localStorage.getItem(trustedCertificateKey(serverUrl)) : null;
+  return {
+    trustedCertificate,
+    allowInsecureTls: https && !trustedCertificate
+      && localStorage.getItem(`talktome:bridge-tls-insecure:${serverUrl}`) === "true"
+  };
 }
 
 function loadBridgeTlsChoice() {
-  allowInsecureTlsInput.checked = localStorage.getItem(`talktome:bridge-tls-insecure:${credentialServer()}`) === "true";
+  const serverUrl = credentialServer();
+  const { trustedCertificate, allowInsecureTls } = bridgeTlsOptions(serverUrl);
+  const https = serverUrl.startsWith("https:");
+  allowInsecureTlsInput.checked = allowInsecureTls;
+  allowInsecureTlsInput.disabled = !https || Boolean(trustedCertificate);
+  localTlsChoice.hidden = Boolean(trustedCertificate);
+  forgetCertificateButton.hidden = !trustedCertificate;
+}
+
+function submitBridgeConnectionSettings(input) {
+  if (input === serverUrlInput || input === apiKeyInput) {
+    certificatePromptRevision += 1;
+    certificatePromptServer = "";
+  }
+  scheduleBridgeSettingsApply(0);
+}
+
+async function offerBridgeCertificate(error, serverUrl, revision) {
+  if (!String(error?.message || error).startsWith("TLS certificate verification failed:")
+    || !serverUrl.startsWith("https:") || serverUrl !== credentialServer()
+    || revision !== certificatePromptRevision || serverUrl === certificatePromptServer
+    || certificateDialog.open || bridgeTlsOptions(serverUrl).trustedCertificate) return;
+
+  certificatePromptServer = serverUrl;
+  try {
+    const probe = await invoke("probe_bridge_certificate", { serverUrl });
+    if (serverUrl !== credentialServer() || revision !== certificatePromptRevision) return;
+    pendingCertificate = { serverUrl, certificate: probe.certificate };
+    certificateAddress.textContent = serverUrl;
+    const groups = probe.sha256.toUpperCase().match(/.{16}/g);
+    const fingerprint = groups.map(group => group.match(/.{2}/g).join(":"));
+    certificateFingerprint.replaceChildren(...fingerprint.flatMap((group, index) =>
+      index ? [":", document.createElement("wbr"), group] : [group]
+    ));
+    certificateDialog.returnValue = "";
+    certificateDialog.showModal();
+  } catch (probeError) {
+    if (serverUrl === credentialServer() && revision === certificatePromptRevision) {
+      setBridgeConnectionError(probeError);
+    }
+  }
+}
+
+async function applyBridgeTlsChoice() {
+  await invoke?.("clear_bridge_presence_for_tls_change").catch(error => setBridgeConnectionError(error));
+  await Promise.all([...managedSessions.values()].map(stopManagedEventStream));
+  managedEventStreamsNeedRestart = true;
+  scheduleBridgeSettingsApply(0);
 }
 
 function getBridgeCredential() {
@@ -557,7 +622,7 @@ async function bridgeApi(method, path, body = null) {
   return invoke("bridge_api_request", {
     serverUrl: normalizeServerUrl(serverUrlInput.value),
     apiKey: getBridgeCredential(),
-    allowInsecureTls: bridgeAllowsUntrustedTls(),
+    ...bridgeTlsOptions(),
     method,
     path,
     body
@@ -850,6 +915,9 @@ function classifyManagedPortError(error) {
   const lower = message.toLowerCase();
   if (!message) {
     return { label: "Error", detail: "Unknown bridge error", retryable: true };
+  }
+  if (lower.startsWith("tls certificate verification failed") || lower.startsWith("untrusted tls is only allowed")) {
+    return { label: "TLS certificate", detail: message, retryable: true };
   }
   if (
     lower.includes("device missing")
@@ -2598,7 +2666,7 @@ async function startNativeManagedEventStream(session) {
       streamId,
       serverUrl: normalizeServerUrl(serverUrlInput.value),
       apiKey: getBridgeCredential(),
-    allowInsecureTls: bridgeAllowsUntrustedTls(),
+      ...bridgeTlsOptions(),
       path: managedSessionPath(session, "/events/stream"),
       inputStreamId: session.inputStreamId,
       outputStreamPrefix: `${session.port.id}:consumer:`
@@ -3727,19 +3795,25 @@ async function announceBridge({ quiet = false, syncConfig = true } = {}) {
   }
 
   const bridgeId = localStorage.getItem(STORAGE_KEYS.bridgeId) || "";
+  const promptRevision = certificatePromptRevision;
   const sendAnnounce = async (authToken) => {
     if (invoke) {
       if (!currentInventory) {
         throw new Error("Audio devices are not ready yet.");
       }
-      return invoke("announce_bridge", {
-        serverUrl,
-        apiKey: authToken,
-        allowInsecureTls: bridgeAllowsUntrustedTls(),
-        bridgeId: bridgeId || null,
-        bridgeName,
-        inventory: currentInventory
-      });
+      try {
+        return await invoke("announce_bridge", {
+          serverUrl,
+          apiKey: authToken,
+          ...bridgeTlsOptions(serverUrl),
+          bridgeId: bridgeId || null,
+          bridgeName,
+          inventory: currentInventory
+        });
+      } catch (error) {
+        void offerBridgeCertificate(error, serverUrl, promptRevision);
+        throw error;
+      }
     }
 
     if (!currentInventory) {
@@ -4395,11 +4469,21 @@ bridgePorts?.addEventListener("pointerdown", startManagedRangeInteraction);
 window.addEventListener("pointerup", finishManagedRangeInteraction);
 window.addEventListener("pointercancel", finishManagedRangeInteraction);
 [serverUrlInput, apiKeyInput, bridgeNameInput].forEach((input) => {
+  const isConnectionInput = input !== bridgeNameInput;
+  let edited = false;
+  const submit = () => {
+    edited = false;
+    submitBridgeConnectionSettings(input);
+  };
   input.addEventListener("input", () => {
+    edited = true;
+    if (isConnectionInput) certificatePromptRevision += 1;
     saveBridgeSettings();
-    if (input === serverUrlInput && credentialServer() !== credentialInputServer) {
-      apiKeyInput.value = "";
-      credentialInputServer = "";
+    if (input === serverUrlInput) {
+      if (credentialServer() !== credentialInputServer) {
+        apiKeyInput.value = "";
+        credentialInputServer = "";
+      }
       loadBridgeTlsChoice();
     }
     if (input === apiKeyInput) credentialInputServer = credentialServer();
@@ -4411,16 +4495,32 @@ window.addEventListener("pointercancel", finishManagedRangeInteraction);
   input.addEventListener("keydown", (event) => {
     if (event.key !== "Enter" || event.isComposing) return;
     event.preventDefault();
-    scheduleBridgeSettingsApply(0);
+    submit();
   });
-  input.addEventListener("change", () => scheduleBridgeSettingsApply(0));
+  input.addEventListener(isConnectionInput ? "blur" : "change", () => {
+    if (edited) submit();
+  });
+});
+certificateDialog.addEventListener("close", async () => {
+  const candidate = pendingCertificate;
+  pendingCertificate = null;
+  if (certificateDialog.returnValue !== "trust" || !candidate || candidate.serverUrl !== credentialServer()) return;
+  localStorage.setItem(trustedCertificateKey(candidate.serverUrl), candidate.certificate);
+  localStorage.removeItem(`talktome:bridge-tls-insecure:${candidate.serverUrl}`);
+  loadBridgeTlsChoice();
+  await applyBridgeTlsChoice();
+});
+forgetCertificateButton.addEventListener("click", async () => {
+  certificatePromptRevision += 1;
+  certificatePromptServer = credentialServer();
+  localStorage.removeItem(trustedCertificateKey(certificatePromptServer));
+  loadBridgeTlsChoice();
+  await applyBridgeTlsChoice();
 });
 allowInsecureTlsInput.addEventListener("change", async () => {
   const serverUrl = credentialServer();
   if (serverUrl) localStorage.setItem(`talktome:bridge-tls-insecure:${serverUrl}`, String(allowInsecureTlsInput.checked));
-  await Promise.all([...managedSessions.values()].map(stopManagedEventStream));
-  managedEventStreamsNeedRestart = true;
-  scheduleBridgeSettingsApply(0);
+  await applyBridgeTlsChoice();
 });
 window.addEventListener("beforeunload", () => {
   if (managedHeartbeatTimer) window.clearInterval(managedHeartbeatTimer);

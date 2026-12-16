@@ -32,3 +32,7 @@ export function looksLikeTlsFailure(error: unknown): boolean {
     text,
   );
 }
+
+export function isExpiredCertificateError(error: unknown): boolean {
+  return /CertificateExpiredException|errSecCertificateExpired|\bcertificate(?: for this server)? (?:has |is )?expired\b|\bexpired (?:server )?certificate\b/i.test(collectErrorText(error));
+}

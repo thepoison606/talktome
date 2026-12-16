@@ -1,0 +1,125 @@
+diff --git a/node_modules/expo-dev-launcher/ios/SwiftUI/DevLauncherErrors.swift b/node_modules/expo-dev-launcher/ios/SwiftUI/DevLauncherErrors.swift
+index aaab52f..38632d5 100644
+--- a/node_modules/expo-dev-launcher/ios/SwiftUI/DevLauncherErrors.swift
++++ b/node_modules/expo-dev-launcher/ios/SwiftUI/DevLauncherErrors.swift
+@@ -26,6 +26,7 @@ enum APIError: Error, LocalizedError {
+ enum AuthError: Error, LocalizedError {
+   case invalidURL
+   case noSessionSecret
++  case sessionStorageFailed
+
+   var errorDescription: String? {
+     switch self {
+@@ -33,6 +34,8 @@ enum AuthError: Error, LocalizedError {
+       return "Invalid authentication URL"
+     case .noSessionSecret:
+       return "No session secret received from authentication"
++    case .sessionStorageFailed:
++      return "Unable to save the Expo session in the Keychain"
+     }
+   }
+ }
+diff --git a/node_modules/expo-dev-launcher/ios/SwiftUI/DevLauncherSessionStore.swift b/node_modules/expo-dev-launcher/ios/SwiftUI/DevLauncherSessionStore.swift
+new file mode 100644
+index 0000000..0613942
+--- /dev/null
++++ b/node_modules/expo-dev-launcher/ios/SwiftUI/DevLauncherSessionStore.swift
+@@ -0,0 +1,47 @@
++import Foundation
++import Security
++
++enum DevLauncherSessionStore {
++  private static let legacyKey = "expo-session-secret"
++  private static let query: [String: String] = [
++    kSecClass as String: kSecClassGenericPassword as String,
++    kSecAttrService as String: "expo.devlauncher",
++    kSecAttrAccount as String: legacyKey
++  ]
++
++  static func load() -> String? {
++    var request: [String: Any] = query
++    request[kSecReturnData as String] = true
++    var item: CFTypeRef?
++    let status = SecItemCopyMatching(request as CFDictionary, &item)
++    let legacySession = UserDefaults.standard.string(forKey: legacyKey)
++    UserDefaults.standard.removeObject(forKey: legacyKey)
++
++    if status == errSecSuccess, let data = item as? Data {
++      return String(data: data, encoding: .utf8)
++    }
++    if status == errSecItemNotFound, let legacySession, save(legacySession) {
++      return legacySession
++    }
++    return nil
++  }
++
++  static func save(_ session: String) -> Bool {
++    let attributes: [String: Any] = [
++      kSecValueData as String: Data(session.utf8),
++      kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly
++    ]
++    var item: [String: Any] = query
++    item.merge(attributes) { _, value in value }
++    let status = SecItemAdd(item as CFDictionary, nil)
++    if status == errSecDuplicateItem {
++      return SecItemUpdate(query as CFDictionary, attributes as CFDictionary) == errSecSuccess
++    }
++    return status == errSecSuccess
++  }
++
++  static func clear() {
++    UserDefaults.standard.removeObject(forKey: legacyKey)
++    SecItemDelete(query as CFDictionary)
++  }
++}
+diff --git a/node_modules/expo-dev-launcher/ios/SwiftUI/DevLauncherViewModel.swift b/node_modules/expo-dev-launcher/ios/SwiftUI/DevLauncherViewModel.swift
+index e998326..6f34621 100644
+--- a/node_modules/expo-dev-launcher/ios/SwiftUI/DevLauncherViewModel.swift
++++ b/node_modules/expo-dev-launcher/ios/SwiftUI/DevLauncherViewModel.swift
+@@ -7,7 +7,6 @@ import Network
+ import EXDevMenu
+
+ private let selectedAccountKey = "expo-selected-account-id"
+-private let sessionKey = "expo-session-secret"
+
+ private let DEV_LAUNCHER_DEFAULT_SCHEME = "expo-dev-launcher"
+ private let BONJOUR_TYPE = "_expo._tcp"
+@@ -414,7 +413,7 @@ class DevLauncherViewModel: ObservableObject {
+   }
+
+   private func checkAuthenticationStatus() {
+-    let sessionSecret = UserDefaults.standard.string(forKey: sessionKey)
++    let sessionSecret = DevLauncherSessionStore.load()
+
+     if let sessionSecret {
+       APIClient.shared.setSession(sessionSecret)
+@@ -427,7 +426,7 @@ class DevLauncherViewModel: ObservableObject {
+   }
+
+   private func clearInvalidSession() {
+-    UserDefaults.standard.removeObject(forKey: sessionKey)
++    DevLauncherSessionStore.clear()
+     APIClient.shared.setSession(nil)
+     isAuthenticated = false
+     user = nil
+@@ -497,7 +496,7 @@ class DevLauncherViewModel: ObservableObject {
+   }
+
+   func signOut() {
+-    UserDefaults.standard.removeObject(forKey: sessionKey)
++    DevLauncherSessionStore.clear()
+     UserDefaults.standard.removeObject(forKey: selectedAccountKey)
+     APIClient.shared.setSession(nil)
+     clearRecentlyOpenedApps()
+@@ -544,7 +543,10 @@ class DevLauncherViewModel: ObservableObject {
+           return
+         }
+
+-        UserDefaults.standard.set(sessionSecret, forKey: sessionKey)
++        guard DevLauncherSessionStore.save(sessionSecret) else {
++          continuation.resume(throwing: AuthError.sessionStorageFailed)
++          return
++        }
+         APIClient.shared.setSession(sessionSecret)
+         continuation.resume(returning: true)
+       }

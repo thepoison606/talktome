@@ -910,47 +910,51 @@ function buildBridgeChannelOptions(device) {
   return options;
 }
 
-function renderBridgeInstanceOptions(selectedBridgeId) {
-  const options = ['<option value="">Select bridge</option>'];
+function buildBridgeInstanceOptions(selectedBridgeId) {
+  const options = [{ value: '', label: 'Select bridge' }];
   const knownSelected = currentBridgeRegistry.some((bridge) => bridge.id === selectedBridgeId);
   if (selectedBridgeId && !knownSelected) {
-    options.push(`<option value="${escapeHtml(selectedBridgeId)}" selected>${escapeHtml(selectedBridgeId)} (saved, offline)</option>`);
+    options.push({ value: selectedBridgeId, label: `${selectedBridgeId} (saved, offline)` });
   }
   currentBridgeRegistry.forEach((bridge) => {
     const staleSuffix = bridge.stale ? ' (stale)' : '';
-    const selected = bridge.id === selectedBridgeId ? ' selected' : '';
-    options.push(`<option value="${escapeHtml(bridge.id)}"${selected}>${escapeHtml(bridge.name || bridge.id)}${staleSuffix}</option>`);
+    options.push({ value: bridge.id, label: `${bridge.name || bridge.id}${staleSuffix}` });
   });
-  return options.join('');
+  return options;
 }
 
-function setBridgeSelectOptions(select, options, selectedValue, fallbackLabel) {
-  select.innerHTML = '';
-  const emptyOption = document.createElement('option');
-  emptyOption.value = '';
-  emptyOption.textContent = fallbackLabel;
-  select.appendChild(emptyOption);
+function renderBridgeInstanceOptions(selectedBridgeId) {
+  return buildBridgeInstanceOptions(selectedBridgeId).map(({ value, label }) => {
+    const selected = value && value === selectedBridgeId ? ' selected' : '';
+    return `<option value="${escapeHtml(value)}"${selected}>${escapeHtml(label)}</option>`;
+  }).join('');
+}
 
-  options.forEach((entry) => {
-    const option = document.createElement('option');
-    option.value = entry.value;
-    option.textContent = entry.label;
-    select.appendChild(option);
-  });
-
-  if (selectedValue && !options.some((entry) => entry.value === selectedValue)) {
-    const option = document.createElement('option');
-    option.value = selectedValue;
-    option.textContent = `${selectedValue} (saved, unavailable)`;
-    select.appendChild(option);
+function setBridgeSelectOptions(select, options, selectedValue, { placeholder, disabled } = {}) {
+  if (placeholder !== undefined) options = [{ value: '', label: placeholder }, ...options];
+  if (selectedValue && !options.some(({ value }) => value === selectedValue)) {
+    options = [...options, { value: selectedValue, label: `${selectedValue} (saved, unavailable)` }];
   }
 
-  select.value = selectedValue || '';
+  // Replacing identical options interrupts an open native dropdown.
+  const unchanged = select.options.length === options.length && options.every(({ value, label }, index) => {
+    const option = select.options[index];
+    return option.value === value && option.textContent === label;
+  });
+  if (!unchanged) {
+    select.replaceChildren(...options.map(({ value, label }) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      return option;
+    }));
+  }
+  if (select.value !== selectedValue) select.value = selectedValue;
+  if (disabled !== undefined && select.disabled !== disabled) select.disabled = disabled;
 }
 
-function setBridgeAudioDeviceOptions(select, options, selectedValue, fallbackLabel) {
-  setBridgeSelectOptions(select, [{ value: 'bridge:none', label: 'None' }, ...options], selectedValue || 'bridge:none', fallbackLabel);
-  select.querySelector('option[value=""]')?.remove();
+function setBridgeAudioDeviceOptions(select, options, selectedValue, disabled) {
+  setBridgeSelectOptions(select, [{ value: 'bridge:none', label: 'None' }, ...options], selectedValue || 'bridge:none', { disabled });
 }
 
 function updateBridgeEndpointDeviceOptions(formKey) {
@@ -974,18 +978,14 @@ function updateBridgeEndpointDeviceOptions(formKey) {
     inputDeviceSelect,
     inputDevices,
     inputSavedValue && (!inputDeviceSelect.value || inputDeviceSelect.value === inputSavedValue) ? inputSavedValue : inputDeviceSelect.value,
-    bridge ? 'Select input device' : 'Select bridge first'
+    !bridge
   );
-  inputDeviceSelect.disabled = !bridge;
   updateBridgeEndpointPairOptions(formKey, 'input');
   if (videoSelect) {
     const selected = videoSelect.value || videoSelect.dataset.savedValue || '';
     setBridgeSelectOptions(videoSelect, (bridge?.inventory?.videoSources || [])
-      .map(source => ({ value: source.id, label: source.name })), selected, 'Off');
-    videoSelect.disabled = !bridge;
-    videoSelect.onchange = () => { videoSelect.dataset.savedValue = videoSelect.value; };
+      .map(source => ({ value: source.id, label: source.name })), selected, { placeholder: 'Off', disabled: !bridge });
   }
-
 
   if (outputDeviceSelect) {
     const outputDevices = (bridge?.inventory?.devices || [])
@@ -998,38 +998,35 @@ function updateBridgeEndpointDeviceOptions(formKey) {
       outputDeviceSelect,
       outputDevices,
       outputSavedValue && (!outputDeviceSelect.value || outputDeviceSelect.value === outputSavedValue) ? outputSavedValue : outputDeviceSelect.value,
-      bridge ? 'Select output device' : 'Select bridge first'
+      !bridge
     );
-    outputDeviceSelect.disabled = !bridge;
     updateBridgeEndpointPairOptions(formKey, 'output');
   }
 }
 
-function updateBridgeEndpointPairOptions(formKey, direction) {
+function updateBridgeEndpointPairOptions(formKey, direction, selectedPair) {
   const bridgeSelect = document.getElementById(`bridge-device-${formKey}`);
   const deviceSelect = document.getElementById(`bridge-${direction}-device-${formKey}`);
   const pairSelect = document.getElementById(`bridge-${direction}-pair-${formKey}`);
   if (!bridgeSelect || !deviceSelect || !pairSelect) return;
   if (deviceSelect.value === 'bridge:none') {
-    pairSelect.innerHTML = '<option value="1:2">—</option>';
-    pairSelect.value = '1:2'; pairSelect.disabled = true;
+    setBridgeSelectOptions(pairSelect, [{ value: '1:2', label: '—' }], '1:2', { disabled: true });
     return;
   }
 
   const bridge = getBridgeById(bridgeSelect.value);
-  const device = deviceSelect.value === 'bridge:none' ? { max_channels: 2 } : getBridgeDeviceById(bridge, deviceSelect.value, direction);
+  const device = getBridgeDeviceById(bridge, deviceSelect.value, direction);
   const savedLeft = pairSelect.dataset.savedLeft || '';
   const savedRight = pairSelect.dataset.savedRight || '';
   const savedPair = savedLeft && savedRight ? `${savedLeft}:${savedRight}` : '';
   const pairs = buildBridgeChannelOptions(device);
-  const preferredValue = pairSelect.value || savedPair;
+  const preferredValue = selectedPair ?? (pairSelect.value || savedPair);
   setBridgeSelectOptions(
     pairSelect,
     pairs,
     preferredValue,
-    device ? 'Select channel' : 'Select device first'
+    { placeholder: device ? 'Select channel' : 'Select device first', disabled: !device }
   );
-  pairSelect.disabled = !device;
 }
 
 function syncBridgeEndpointFormsWithRegistry() {
@@ -1039,8 +1036,7 @@ function syncBridgeEndpointFormsWithRegistry() {
     if (!formKey || !bridgeSelect) return;
 
     const selectedBridgeId = bridgeSelect.value || '';
-    bridgeSelect.innerHTML = renderBridgeInstanceOptions(selectedBridgeId);
-    bridgeSelect.value = selectedBridgeId;
+    setBridgeSelectOptions(bridgeSelect, buildBridgeInstanceOptions(selectedBridgeId), selectedBridgeId);
     updateBridgeEndpointDeviceOptions(formKey);
   });
 }
@@ -1233,6 +1229,8 @@ function initializeBridgeEndpointForms() {
     });
     const triggerModeSelect = document.getElementById(`bridge-trigger-mode-${formKey}`);
     triggerModeSelect?.addEventListener('change', () => syncBridgeTriggerControls(formKey));
+    const videoSelect = document.getElementById(`bridge-video-source-${formKey}`);
+    videoSelect?.addEventListener('change', () => { videoSelect.dataset.savedValue = videoSelect.value; });
     syncBridgeTriggerControls(formKey);
     bridgeSelect.dataset.bridgeReady = 'true';
     updateBridgeEndpointDeviceOptions(formKey);
@@ -2111,6 +2109,8 @@ function startStatusStream() {
           users: refreshUsers,
           conferences: refreshConferences,
           feeds: refreshFeeds,
+          // A conference membership change can be batched with a Bridge update.
+          bridgeRoutingInPlace: !refreshConferences,
         }).catch((error) => {
           console.error('Failed to refresh admin data after a server update:', error);
         });
@@ -3176,20 +3176,81 @@ async function restoreOpenListState(state = {}) {
   }
 }
 
-async function refreshAdminLists({ users: refreshUsers = false, conferences: refreshConferences = false, feeds: refreshFeeds = false } = {}) {
-  const { users, conferences, feeds, bridges } = await fetchAdminCollections();
+const renderedBridgeCollections = { users: null, feeds: null };
+const bridgeRoutingSelects = {
+  bridge_device: 'device',
+  bridge_input_device: 'input-device',
+  bridge_output_device: 'output-device',
+  bridge_video_source: 'video-source',
+};
+const bridgeRoutingRefreshFields = new Set([
+  ...Object.keys(bridgeRoutingSelects),
+  'bridge_input_left_channel', 'bridge_input_right_channel',
+  'bridge_output_left_channel', 'bridge_output_right_channel',
+  'bridge_updated_at', 'last_online_at',
+]);
 
-  if (refreshUsers) {
+function syncBridgeRoutingInPlace(kind, items) {
+  const previous = renderedBridgeCollections[kind];
+  if (!previous) return false;
+  const withoutRouting = (key, value) => bridgeRoutingRefreshFields.has(key) ? undefined : value;
+  if (JSON.stringify(previous, withoutRouting) !== JSON.stringify(items, withoutRouting)) return false;
+
+  // Choosing a channel may complete a save that also assigns a new device.
+  // Keep the form mounted when it already shows those device assignments.
+  const formKeys = items.map(item => kind === 'users' ? String(item.id) : `feed-${item.id}`);
+  const devicesAlreadyShown = items.every((item, index) => (
+    Object.entries(bridgeRoutingSelects).every(([field, selectName]) => (
+      item[field] === previous[index][field]
+      || document.getElementById(`bridge-${selectName}-${formKeys[index]}`)?.value === item[field]
+    ))
+  ));
+  if (!devicesAlreadyShown) return false;
+
+  items.forEach((item, index) => {
+    const formKey = formKeys[index];
+    for (const direction of ['input', 'output']) {
+      const leftKey = `bridge_${direction}_left_channel`;
+      const rightKey = `bridge_${direction}_right_channel`;
+      if (item[leftKey] === previous[index][leftKey] && item[rightKey] === previous[index][rightKey]) continue;
+
+      const pair = document.getElementById(`bridge-${direction}-pair-${formKey}`);
+      if (!pair) continue;
+      const savedPair = pair.dataset.savedLeft && pair.dataset.savedRight
+        ? `${pair.dataset.savedLeft}:${pair.dataset.savedRight}` : '';
+      pair.dataset.savedLeft = valueOrEmpty(item[leftKey]);
+      pair.dataset.savedRight = valueOrEmpty(item[rightKey]);
+      // An update from another client must not overwrite an edit in progress.
+      if (pair.value === savedPair) {
+        const selected = pair.dataset.savedLeft && pair.dataset.savedRight
+          ? `${pair.dataset.savedLeft}:${pair.dataset.savedRight}` : '';
+        updateBridgeEndpointPairOptions(formKey, direction, selected);
+      }
+    }
+  });
+  renderedBridgeCollections[kind] = items.map(item => ({ ...item }));
+  return true;
+}
+
+async function refreshAdminLists({
+  users: refreshUsers = false, conferences: refreshConferences = false, feeds: refreshFeeds = false,
+  bridgeRoutingInPlace = false,
+} = {}) {
+  const { users, conferences, feeds, bridges } = await fetchAdminCollections();
+  const rebuildUsers = refreshUsers && !(bridgeRoutingInPlace && syncBridgeRoutingInPlace('users', users));
+  const rebuildFeeds = refreshFeeds && !(bridgeRoutingInPlace && syncBridgeRoutingInPlace('feeds', feeds));
+
+  if (rebuildUsers) {
     await renderUserList(users, conferences, feeds, bridges);
   }
-  if (refreshFeeds) {
+  if (rebuildFeeds) {
     await renderFeedList(feeds);
   }
   if (refreshConferences) {
     await renderConferenceList(conferences, users);
   }
 
-  if (refreshUsers || refreshConferences || refreshFeeds) {
+  if (rebuildUsers || refreshConferences || rebuildFeeds) {
     renderTargetMatrix(users, conferences, feeds);
     await loadProductions({ selectId: selectedProductionId });
   }
@@ -3238,6 +3299,7 @@ async function saveUserTargetAddRemove(userId, toggle) {
 }
 
 async function renderUserList(users, conferences, feeds, bridges = currentBridgeRegistry) {
+  renderedBridgeCollections.users = users.map(user => ({ ...user }));
   currentBridgeRegistry = Array.isArray(bridges) ? bridges : [];
   targetAssignmentsByUser.clear();
   const userList = document.getElementById('user-list');
@@ -3492,6 +3554,7 @@ async function saveFeedVideoPermission(feedId, allowed, control) {
 }
 
 async function renderFeedList(feeds) {
+  renderedBridgeCollections.feeds = feeds.map(feed => ({ ...feed }));
   const feedList = document.getElementById('feed-list');
   feedList.innerHTML = '';
 

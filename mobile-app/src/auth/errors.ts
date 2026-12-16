@@ -80,3 +80,10 @@ export class TlsUntrustedError extends Error {
     this.name = 'TlsUntrustedError';
   }
 }
+
+export class TlsCertificateExpiredError extends Error {
+  constructor() {
+    super('The server’s HTTPS certificate has expired. Ask the server administrator to renew it.');
+    this.name = 'TlsCertificateExpiredError';
+  }
+}
