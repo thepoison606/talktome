@@ -99,3 +99,5 @@ jobs:
             TALKTOME_VERSION=${{ steps.release.outputs.version }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=talktome-multiarch
+          cache-to: type=gha,mode=max,scope=talktome-multiarch
