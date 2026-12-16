@@ -441,54 +441,8 @@ jobs:
   docker-publish:
     name: Publish Docker image
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [version, docker-smoke]
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ inputs.source_ref || github.ref }}
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: |
-            ghcr.io/${{ github.repository_owner }}/talktome
-            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/talktome
-          tags: |
-            type=ref,event=tag
-            type=raw,value=latest
-
-      - name: Build and push multi-arch image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          build-args: |
-            TALKTOME_VERSION=${{ needs.version.outputs.app_version }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=talktome-multiarch
-          cache-to: type=gha,mode=max,scope=talktome-multiarch
+    needs: docker-smoke
+    uses: ./.github/workflows/docker-publish.yml
+    with:
+      release_tag: ${{ github.ref_name }}
+    secrets: inherit

@@ -1,0 +1,101 @@
+name: Publish Docker release
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Published Talktome release tag
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published Talktome release tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-docker-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and publish Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release tag
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "Expected a Talktome version tag such as v1.6.14" >&2
+            exit 1
+          fi
+          gh release view "$RELEASE_TAG" --json isDraft,tagName |
+            jq -e --arg tag "$RELEASE_TAG" '.tagName == $tag and (.isDraft | not)' >/dev/null
+          echo "version=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+          latest_tag="$(gh release view --json tagName --jq .tagName)"
+          if [[ "$latest_tag" == "$RELEASE_TAG" ]]; then
+            echo "is_latest=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout release source
+        uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.release_tag }}
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+          cache-image: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            ghcr.io/${{ github.repository_owner }}/talktome
+            docker.io/${{ secrets.DOCKERHUB_USERNAME }}/talktome
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ inputs.release_tag }}
+            type=raw,value=latest,enable=${{ steps.release.outputs.is_latest == 'true' }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            TALKTOME_VERSION=${{ steps.release.outputs.version }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
