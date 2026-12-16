@@ -17,6 +17,7 @@ import {
   parseProductions,
   talkTargetIdentity,
   type ActiveProducer,
+  type LoginOptions,
   type OperatorIdentity,
   type Production,
   type TargetAudioPreference,
@@ -279,16 +280,21 @@ export class SessionController {
       useSessionStore.setState({ loginOptions: null });
       return;
     }
+    let loginOptions: LoginOptions = { guestLogin: { enabled: false, label: 'Guest' }, sso: { enabled: false } };
     try {
-      this.prepareHttp(serverAddress);
-      const loginOptions = await this.api?.loginOptions();
-      useSessionStore.setState({
-        loginOptions: loginOptions ?? { guestLogin: { enabled: false, label: 'Guest' }, sso: { enabled: false } },
+      // Input-driven lookups can overlap a login and must not replace its HTTP client or cookies.
+      const { baseUrl } = parseServerAddress(serverAddress);
+      const http = new TalkToMeHttp({
+        baseUrl,
+        retryLocalNetworkErrors: Platform.OS === 'ios',
+        getCookies: () => ({}),
+        setCookies: () => {},
       });
-    } catch {
-      useSessionStore.setState({
-        loginOptions: { guestLogin: { enabled: false, label: 'Guest' }, sso: { enabled: false } },
-      });
+      loginOptions = await new ApiClient(http).loginOptions();
+    } catch {}
+
+    if (useSessionStore.getState().serverAddress === serverAddress) {
+      useSessionStore.setState({ loginOptions });
     }
   }
 

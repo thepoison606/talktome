@@ -141,6 +141,34 @@ describe('panel registration in the native session', () => {
     } finally { vi.unstubAllGlobals(); }
   });
 
+  it('offers the fingerprint for a login link even if login options refresh during the TLS check', async () => {
+    const { c } = fixture();
+    const login = { serverAddress: 'https://203.0.113.12:8443', token: 'test-login-link' };
+    const probe = { hostname: '203.0.113.12', sha256: '12'.repeat(32) };
+    mocks.probe.mockResolvedValue(probe);
+    let rejectHealth!: (error: Error) => void;
+    const health = new Promise<Response>((_, reject) => { rejectHealth = reject; });
+    const fetchImpl = vi.fn<typeof fetch>(async url => {
+      if (String(url).endsWith('/api/v1/health')) return health;
+      return Response.json({ guestLogin: { enabled: false, label: 'Guest' }, sso: { enabled: false } });
+    });
+    vi.stubGlobal('fetch', fetchImpl);
+    try {
+      const signingIn = c.loginWithToken(login);
+      await c.refreshLoginOptions(login.serverAddress);
+      rejectHealth(new Error('fetch failed: UnexpectedException: A TLS error caused the secure connection to fail. (at ExpoModulesCore/Promise.swift:56)'));
+
+      await expect(signingIn).rejects.toBeInstanceOf(TlsUntrustedError);
+      expect(useSessionStore.getState().pendingCertificate).toEqual({ ...probe, serverAddress: login.serverAddress });
+      expect(mocks.setPins).not.toHaveBeenCalled();
+      expect(fetchImpl.mock.calls.map(([url]) => url)).toEqual([
+        `${login.serverAddress}/api/v1/health`,
+        `${login.serverAddress}/login/options`,
+      ]);
+      expect(fetchImpl.mock.calls[1]?.[1]?.credentials).toBe('omit');
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it.each([
     'fetch failed: UnexpectedException: A TLS error caused the secure connection to fail. (at ExpoModulesCore/Promise.swift:56)',
     'Network request failed',
