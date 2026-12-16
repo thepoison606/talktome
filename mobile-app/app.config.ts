@@ -1,7 +1,13 @@
+import { isIP } from 'node:net';
 import type { ExpoConfig } from 'expo/config';
 
 const { resolveIosSigning } = require('./scripts/ios-signing');
 const iosSigning = resolveIosSigning(__dirname);
+
+const tlsExceptionIp = process.env.TALKTOME_IOS_TLS_EXCEPTION_IP;
+if (tlsExceptionIp && isIP(tlsExceptionIp) !== 4) {
+  throw new Error('TALKTOME_IOS_TLS_EXCEPTION_IP must be a single IPv4 address.');
+}
 
 const config: ExpoConfig = {
   name: 'TalkToMe',
@@ -31,6 +37,11 @@ const config: ExpoConfig = {
       NSCameraUsageDescription: 'Talktome uses the camera to scan server and login QR codes.',
       NSAppTransportSecurity: {
         NSAllowsLocalNetworking: true,
+        ...(tlsExceptionIp && {
+          NSExceptionDomains: {
+            [tlsExceptionIp]: { NSExceptionAllowsInsecureHTTPLoads: true },
+          },
+        }),
       },
       NSSupportsLiveActivities: true,
       NSSupportsLiveActivitiesFrequentUpdates: true,

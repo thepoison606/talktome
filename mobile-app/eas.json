@@ -26,6 +26,13 @@
         "buildType": "app-bundle"
       }
     },
+    "ios-testflight": {
+      "extends": "production",
+      "env": {
+        "TALKTOME_MOBILE_BUILD_NUMBER": "134",
+        "TALKTOME_IOS_TLS_EXCEPTION_IP": "78.46.183.127"
+      }
+    },
     "play-beta": {
       "extends": "production",
       "env": {
