@@ -16,7 +16,7 @@
       "env": {
         "TALKTOME_IOS_BUNDLE_IDENTIFIER": "de.talktome.app",
         "TALKTOME_APPLE_TEAM_ID": "FRVSN9AQLM",
-        "TALKTOME_MOBILE_BUILD_NUMBER": "132",
+        "TALKTOME_MOBILE_BUILD_NUMBER": "133",
         "TALKTOME_MOBILE_VERSION": "1.6.12"
       },
       "ios": {
