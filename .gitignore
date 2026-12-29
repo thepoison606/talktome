@@ -71,3 +71,5 @@ server-app/tauri.release-version.json
 
 # local build artifacts
 talktome_win64_bundle/
+site/
+__pycache__/

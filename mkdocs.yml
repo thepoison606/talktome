@@ -1,0 +1,61 @@
+site_name: Talktome Documentation
+site_description: User, technician and admin guides for the Talktome WebRTC intercom.
+site_url: https://thepoison606.github.io/talktome/
+repo_url: https://github.com/thepoison606/talktome
+repo_name: thepoison606/talktome
+edit_uri: edit/main/docs/
+
+# Only the guides are published. The other files in docs/ are developer notes
+# and stay on GitHub; links to them are rewritten to GitHub URLs by the hook.
+exclude_docs: |
+  /*.md
+  !/index.md
+  !/user-guide.md
+  !/technician-guide.md
+  !/admin-guide.md
+
+nav:
+  - Home: index.md
+  - User Guide: user-guide.md
+  - Technician Guide: technician-guide.md
+  - Admin Guide: admin-guide.md
+
+hooks:
+  - .github/docs-site/hooks.py
+
+theme:
+  name: material
+  logo: images/talktome-mark.png
+  favicon: images/talktome-favicon.png
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: deep purple
+      accent: deep purple
+      toggle:
+        icon: material/weather-night
+        name: Dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: deep purple
+      accent: deep purple
+      toggle:
+        icon: material/weather-sunny
+        name: Light mode
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - toc.follow
+    - search.highlight
+    - content.action.edit
+
+markdown_extensions:
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - admonition
+  - pymdownx.details
+  - pymdownx.superfences

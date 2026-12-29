@@ -176,7 +176,7 @@ Still stuck? Ask your intercom technician.
 
 ---
 
-<details>
+<details markdown>
 <summary><strong>More features</strong></summary>
 
 **App**

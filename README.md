@@ -2,6 +2,8 @@
 
 WebRTC intercom app built with Node.js, mediasoup and Socket.IO.
 
+**📖 Guides:** [📱 User Guide](docs/user-guide.md) · [🎧 Technician Guide](docs/technician-guide.md) · [🛠 Admin Guide](docs/admin-guide.md)
+
 <img src="public/images/iphone_ipad.png" alt="Talktome mobile UI" width="800">
 
 ## Community
