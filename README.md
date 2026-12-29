@@ -26,6 +26,15 @@ If talktome helps you, you can support its development with a coffee.
 - Headless client that turns a Raspberry Pi (or any small Linux board) into an intercom panel with Elgato Stream Deck keys and dials, GPIO tally and PTT, and a web admin UI.
 - Optional multiple-production matrices with scoped users, conferences, feeds and production admins.
 
+## Documentation
+
+- **[User Guide](docs/user-guide.md):** install the app, sign in with a QR code,
+  login link or browser, talk, listen and change settings.
+- **[Technician Guide](docs/technician-guide.md):** run Talktome during a
+  production: routing, onboarding crew, monitoring and live troubleshooting.
+- **[Admin Guide](docs/admin-guide.md):** install and configure the server,
+  networking, access, backups and upgrades.
+
 ## Quick Start
 
 Choose one way to run the application:
