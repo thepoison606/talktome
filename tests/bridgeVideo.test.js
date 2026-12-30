@@ -122,3 +122,16 @@ test('selecting Off is autosaved and reconciles only the video path', async () =
   assert.equal(f.session.producerId, 'audio-1'); assert.equal(f.session.ready, true);
   assert.equal(f.context.managedFeedVideoStatus(off, { videoFrames: 100 }), '');
 });
+
+test('a Bridge user gets the feeds assigned in its Productions, also when only one is in use', () => {
+  const server = fs.readFileSync(path.join(root, 'src/server/serverCore.js'), 'utf8');
+  const start = server.indexOf('function getEffectiveFeedIdsForPeer(');
+  const code = server.slice(start, server.indexOf('\nfunction ', start + 1));
+  const context = vm.createContext({
+    isOperatorPeer: () => true, getFeedIdsForUser: () => [], getEnabledProductionsForUser: () => [],
+    getProductionsForUser: () => [{ id: 1 }, { id: 2 }], getProductionFeedIdsForUser: (user, production) => (production === 1 ? [7] : [7, 9]),
+  });
+  vm.runInContext(code, context);
+  assert.deepEqual([...context.getEffectiveFeedIdsForPeer({ kind: 'user', userId: 3, productionId: null, isBridgePeer: true })], [7, 9]);
+  assert.deepEqual([...context.getEffectiveFeedIdsForPeer({ kind: 'user', userId: 3, productionId: 1 })], [7], 'browsers use their active Production');
+});

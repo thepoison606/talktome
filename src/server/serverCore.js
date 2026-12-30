@@ -496,6 +496,15 @@ function getEffectiveFeedIdsForPeer(peer) {
   if (!peer || !isOperatorPeer(peer)) return [];
   const userId = peer.kind === "guest" ? peer.guestProfileUserId : peer.userId;
   if (userId === null || userId === undefined) return [];
+  // Bridge users have no active Production. They get the feeds assigned to them
+  // in any of their Productions, as the Matrix shows them. Assignments are also
+  // stored per Production when only one is in use.
+  if (peer.isBridgePeer) {
+    return [...new Set([
+      ...getFeedIdsForUser(userId),
+      ...getProductionsForUser(userId).flatMap(production => getProductionFeedIdsForUser(userId, production.id)),
+    ])];
+  }
   return peer.productionId === null || peer.productionId === undefined
     ? getFeedIdsForUser(userId)
     : getProductionFeedIdsForUser(userId, peer.productionId);
@@ -5990,10 +5999,12 @@ app.post("/api/v1/bridge/sessions", requireBridgeApiAuth, (req, res) => {
       feedId: req.body?.feedId,
       portId: req.body?.portId,
       remoteAddress: resolveBridgeRequestIp(req),
+      feedVideo: req.body?.feedVideo === true,
     });
     res.json({
       sessionId: session.id,
       port: session.port,
+      feedVideo: session.peer?.feedVideo === true,
       panelSettings: session.peer?.kind === 'user' ? remotePanels.savedSettings(session.peer.userId) : null,
       targetAudioStates: session.peer?.kind === 'user' ? getUserTargetAudioStates(session.peer.userId) : [],
     });
@@ -6513,8 +6524,11 @@ app.post(
         }
       }
       if (!producerPeerId) return res.status(404).json({ error: "Producer not found" });
-      if (peers.get(producerPeerId)?.producers.get(producerId)?.kind === "video") {
-        return res.status(400).json({ error: "Video requires a browser WebRTC receiver" });
+      const producerPeer = peers.get(producerPeerId);
+      const sourceProducer = producerPeer.producers.get(producerId);
+      const isVideo = sourceProducer.kind === "video";
+      if (isVideo && !mayReceiveFeedVideo(sourceProducer, producerPeer, req.bridgePeer)) {
+        return res.status(403).json({ error: "Feed video is not available to this Bridge user" });
       }
       if (!router.canConsume({ producerId, rtpCapabilities: router.rtpCapabilities })) {
         return res.status(409).json({ error: "Cannot consume producer" });
@@ -6541,6 +6555,10 @@ app.post(
         rtpCapabilities: router.rtpCapabilities,
         paused: true,
       });
+      if (isVideo && !mayReceiveFeedVideo(sourceProducer, producerPeer, req.bridgePeer)) {
+        transport.close();
+        return res.status(403).json({ error: "Feed video is not available to this Bridge user" });
+      }
       consumer.__plainTransport = transport;
       consumer.__bridgeRtpHandshakeRequired = useRtpHandshake;
       req.bridgePeer.consumers.set(consumer.id, consumer);
@@ -6563,6 +6581,8 @@ app.post(
         } catch {}
       };
       consumer.on("transportclose", cleanup);
+      // Video is also closed by the server, for example when the feed is unassigned.
+      if (isVideo) consumer.observer.once("close", cleanup);
       consumer.on("producerclose", () => {
         cleanup();
         queueBridgeControlEvent(req.bridgeSession, "consumer-closed", {
@@ -7860,7 +7880,7 @@ function closeBridgeControlSession(sessionId, reason = "bridge-session-closed") 
   return true;
 }
 
-function createBridgeControlSession({ bridgeId, userId = null, feedId = null, portId = null, remoteAddress = null }) {
+function createBridgeControlSession({ bridgeId, userId = null, feedId = null, portId = null, remoteAddress = null, feedVideo = false }) {
   const config = buildBridgeRuntimeConfig(bridgeId);
   const normalizedPortId = typeof portId === "string" && portId.trim() ? portId.trim() : null;
   const numericUserId = userId !== null && userId !== undefined ? Number(userId) : null;
@@ -7950,12 +7970,22 @@ function createBridgeControlSession({ bridgeId, userId = null, feedId = null, po
     pttStartedAt: 0,
     plainSendTransport: null,
     isBridgePeer: true,
+    // Opt-in: older Bridges are audio-only and must never see video producers.
+    feedVideo: !isFeedPort && feedVideo === true,
     bridgeId: session.bridgeId,
     connectedAt: session.createdAt,
   };
   session.peer = peer;
   bridgeControlSessions.set(id, session);
   peers.set(id, peer);
+  if (peer.feedVideo) {
+    // Register for video that runs already, so that its end is reported too.
+    for (const [speakerSocketId, speakerPeer] of peers) {
+      for (const producer of speakerPeer.producers.values()) {
+        if (producer.kind === "video" && !producer.closed && !producer.paused) syncProducerRecipients({ producer, speakerSocketId });
+      }
+    }
+  }
   console.log(
     `[MEDIA][BRIDGE][SESSION] open ${session.bridgeId}/${session.kind}:${session.userId ?? session.feedId} `
     + `id=${session.id} port=${session.port.id}`
@@ -8132,6 +8162,7 @@ function buildBridgeProducerPayload(peerId, producerId, appData, { retainOnly = 
   return {
     peerId,
     producerId,
+    kind: speakerPeer?.producers?.get(producerId)?.kind || "audio",
     appData,
     retainOnly: Boolean(retainOnly),
     speakerUserId: speakerPeer?.userId ?? speakerPeer?.guestProfileUserId ?? null,
@@ -8161,7 +8192,14 @@ function listActiveProducersForPeer(peer, peerId) {
   for (const [otherPeerId, otherPeer] of peers) {
     if (otherPeerId === peerId) continue;
     for (const [producerId, producer] of otherPeer.producers) {
-      if (!producer || producer.closed || producer.kind === "video") continue;
+      if (!producer || producer.closed) continue;
+      if (producer.kind === "video") {
+        // Browsers ask for feed video separately; a Bridge gets one list.
+        if (peer.isBridgePeer && mayReceiveFeedVideo(producer, otherPeer, peer)) {
+          response.push(buildBridgeProducerPayload(otherPeerId, producerId, producer.appData));
+        }
+        continue;
+      }
       const appData = producer.appData;
       const type = String(appData?.type || "").trim().toLowerCase();
       let activeDelivery = null;

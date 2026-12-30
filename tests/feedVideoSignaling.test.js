@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
+const dgram = require('node:dgram');
 const { spawn, execFileSync } = require('node:child_process');
 const { setTimeout: delay } = require('node:timers/promises');
 const { io } = require('socket.io-client');
@@ -43,6 +44,7 @@ test('audio, camera and plain RTP coexist with a shared WebRTC port', { timeout:
     db.updateFeedBridgeEndpoint(feed, { enabled: true, bridgeDevice: 'video-test' });
     const bridgeUser = Number(db.createUser('Bridge user', 'test-only'));
     db.updateUserBridgeEndpoint(bridgeUser, { enabled: true, bridgeDevice: 'video-test' });
+    db.setProductionUser(production, bridgeUser); db.addProductionTarget(production, bridgeUser, 'feed', feed);
     for (const name of ['Viewer','Native','Unassigned']) {
       const id = Number(db.createUser(name,'test-only')); db.setProductionUser(production,id);
       if(name !== 'Unassigned') db.addProductionTarget(production,id,'feed',feed);
@@ -245,6 +247,41 @@ test('audio, camera and plain RTP coexist with a shared WebRTC port', { timeout:
   assert(bridgeActive.some(p => p.producerId === bridgeVideo.id && p.kind === 'video'));
   assert((await request(native, 'request-active-producers')).every(p => p.kind === 'audio'));
   assert.deepEqual(await request(unassigned, 'request-active-producers'), []);
+  // A Bridge user with the feed assigned receives its video over plain RTP, but
+  // only when the Bridge asks for it: older Bridges are audio-only.
+  const bridgeRoute = id => `/api/v1/bridge/sessions/${id}`;
+  assert.equal(userBridge.feedVideo, false);
+  const legacyList = (await api('GET', bridgeRoute(userBridge.sessionId) + '/active-producers')).producers;
+  assert.deepEqual(legacyList.map(p => [p.producerId, p.kind]), [[bridgeAudio.id, 'audio']]);
+  await api('POST', bridgeRoute(userBridge.sessionId) + '/consumers', { producerId: bridgeVideo.id, rtpHandshake: true }, 403);
+  const videoBridge = await api('POST', '/api/v1/bridge/sessions', { bridgeId: 'video-test', portId: `user-${fixture.bridgeUser}`, feedVideo: true });
+  assert.equal(videoBridge.feedVideo, true);
+  const videoRoute = bridgeRoute(videoBridge.sessionId);
+  const videoList = (await api('GET', videoRoute + '/active-producers')).producers;
+  assert.deepEqual(videoList.map(p => p.kind).sort(), ['audio', 'video']);
+  const received = [], returnSocket = dgram.createSocket('udp4'), sendSocket = dgram.createSocket('udp4');
+  t.after(() => { returnSocket.close(); sendSocket.close(); });
+  await new Promise(resolve => returnSocket.bind(0, '127.0.0.1', resolve));
+  const returned = await api('POST', videoRoute + '/consumers', { producerId: bridgeVideo.id, rtpHandshake: true });
+  // RTCP and mediasoup's bandwidth probes (another SSRC) arrive on the same port.
+  returnSocket.on('message', packet => {
+    const rtcp = packet[1] >= 192 && packet[1] <= 223;
+    if (!rtcp && packet.length > 12 && packet.readUInt32BE(8) === returned.rtpParameters.encodings[0].ssrc) received.push(packet);
+  });
+  assert.equal(returned.kind, 'video');
+  assert.equal(returned.rtpParameters.codecs[0].mimeType, 'video/H264');
+  const report = Buffer.alloc(8); report[0] = 0x80; report[1] = 201; report.writeUInt16BE(1, 2); report.writeUInt32BE(1, 4);
+  const resumed = api('POST', videoRoute + `/consumers/${returned.id}/resume`, {});
+  returnSocket.send(report, returned.transport.port, '127.0.0.1');
+  await resumed;
+  for (let i = 0; i < 40 && !received.length; i++) {
+    const packet = Buffer.alloc(40, 1); packet[0] = 0x80; packet[1] = 0x80 | videoTransport.payloadType;
+    packet.writeUInt16BE(1000 + i, 2); packet.writeUInt32BE(90000 + i * 3600, 4); packet.writeUInt32BE(videoTransport.ssrc, 8);
+    packet[12] = 0x67; // H.264 SPS: mediasoup forwards from a key frame on
+    sendSocket.send(packet, videoTransport.port, '127.0.0.1'); await delay(25);
+  }
+  assert(received.length, 'the Bridge receives video RTP');
+  assert.equal(received[0][1] & 0x7f, returned.rtpParameters.codecs[0].payloadType);
   const h264 = await request(viewer, 'consume', { producerId: bridgeVideo.id, rtpCapabilities: caps });
   assert.equal(h264.kind, 'video'); assert(h264.id);
   const audioReplacement = await api('POST', route + '/producers', audioTransport);
@@ -254,6 +291,9 @@ test('audio, camera and plain RTP coexist with a shared WebRTC port', { timeout:
   await delay(20);
   assert.deepEqual((await request(viewer, 'request-active-producers')).map(p => p.producerId), [audioReplacement.id]);
   assert(closed.some(p => p.producerId === bridgeVideo.id));
+  const videoEvents = (await api('GET', videoRoute + '/events')).events;
+  assert(videoEvents.some(entry => entry.event === 'producer-closed' && entry.payload?.producerId === bridgeVideo.id), JSON.stringify(videoEvents));
+  assert((await api('GET', videoRoute + '/active-producers')).producers.every(p => p.kind === 'audio'));
   const disabledConfig = await api('GET', '/api/v1/bridge/video-test/config');
   assert.equal(disabledConfig.ports.find(port => port.kind === 'feed').videoAllowed, false);
   assert.equal(disabledConfig.ports.find(port => port.kind === 'feed').videoSource, inventory.videoSources[1].id);
