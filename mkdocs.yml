@@ -4,6 +4,9 @@ site_url: https://thepoison606.github.io/talktome/
 repo_url: https://github.com/thepoison606/talktome
 repo_name: thepoison606/talktome
 edit_uri: edit/main/docs/
+# The guides use <img src="images/...">, which MkDocs does not rewrite. Pages
+# next to the images folder keep these paths valid here and on GitHub.
+use_directory_urls: false
 
 # Only the guides are published. The other files in docs/ are developer notes
 # and stay on GitHub; links to them are rewritten to GitHub URLs by the hook.
