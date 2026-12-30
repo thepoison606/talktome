@@ -1,7 +1,15 @@
 const { getBridgeRemoteAddress, getBridgeDeviceStatus } = require('./bridgeDeviceStatus');
 const { sanitizePortReport, endpointIssues } = require('./bridgePortStatus');
 const bridgeTalkTrigger = require('../../public/bridgeTalkTrigger');
-const { isFeedVideoAllowed, FEED_VIDEO_CODECS, canPublishFeedMedia, canReceiveFeedVideo } = require("./feedVideoPolicy");
+const { isFeedVideoAllowed, FEED_VIDEO_CODECS, ownedFeedIdForPeer, canPublishFeedMedia, canReceiveFeedVideo } = require("./feedVideoPolicy");
+const {
+  normalizeCommentaryConfig,
+  validateCommentaryConfig,
+  createCommentaryState,
+  applyCommentaryIntent,
+  computeCommentaryRouting,
+  commentaryStatePayload,
+} = require("./commentaryState");
 const express = require("express");
 const { installHttpRateLimits } = require("./httpRateLimits");
 const fs = require("fs");
@@ -222,6 +230,8 @@ const {
   getAvailableProductionTargets,
   editProductionTarget,
   getBridgeTargetsForUser,
+  updateUserCommentary,
+  getCommentaryFeedGaps,
   getConfiguredBridgeTargetsForUser,
   getBridgePanelTargetsForUser,
   addProductionTarget,
@@ -1028,7 +1038,7 @@ async function sampleMediaWorkerCpu() {
 function scheduleAdminStatusBroadcast(reason = "status-changed") {
   if (adminStatusStreams.size === 0) return;
   pendingAdminStatusReason = reason;
-  if (reason === "bridge-endpoint-updated") {
+  if (reason === "bridge-endpoint-updated" || reason === "commentary-updated") {
     pendingAdminStatusRefresh.users = true;
   } else if (reason === "bridge-feed-endpoint-updated") {
     pendingAdminStatusRefresh.feeds = true;
@@ -1938,6 +1948,11 @@ function arePeersInSameActiveProduction(firstPeer, secondPeer) {
 function isTalkTargetAllowedForPeer(peer, target) {
   if (!target || !isOperatorPeer(peer)) return false;
   if (target.type !== "conference") return true;
+  // Any conference may be configured as an On Air output of a commentary position.
+  const onAirOutputs = peer.commentary?.config?.enabled ? Object.values(peer.commentary.config.outputs || {}) : [];
+  if (onAirOutputs.some(({ target: onAir }) => onAir?.type === "conference" && String(onAir.id) === String(target.id))) {
+    return true;
+  }
   if (!isPeerMemberOfConference(peer, target.id)) return false;
   if (!areMultipleProductionsEnabled() || peer.productionId == null) return true;
 
@@ -2474,6 +2489,7 @@ function buildCompanionUserState(userId, fallbackName = null, incomingSnapshot =
     targetAudioStates: normalizeCompanionTargetAudioStates(base.targetAudioStates),
     addressedNow: incomingTalkState.addressedNow,
     replyTarget: incomingTalkState.replyTarget,
+    commentary: isCommentaryPeer(peer) ? commentaryStatePayload(peer.commentary.config, peer.commentary.state) : null,
     updatedAt: base.updatedAt || null,
   };
 }
@@ -2768,7 +2784,189 @@ function dispatchTalkCommandToUser(userId, payload, options = {}) {
   if (payload.tapToLock === true && !getResolvedUserAudioSettings(userId).tapToLock) {
     payload = { ...payload, tapToLock: false };
   }
+  const commentaryPeer = findUserPeerByUserId(userId)?.peer;
+  if (isCommentaryPeer(commentaryPeer) && !commentaryPeer.commentary.config.allowLatch) {
+    if (payload.action === "lock-toggle") {
+      return { ok: false, status: 409, error: "Latching is disabled for this commentary position" };
+    }
+    if (payload.tapToLock === true) payload = { ...payload, tapToLock: false };
+  }
   return dispatchCompanionCommandToUser(userId, "api-talk-command", payload, options);
+}
+
+// ---------------------------------------------------------------------------
+// Commentary position
+//
+// A user configured as commentary position has On Air outputs A/B, Cough and
+// a comm cam feed. The server owns the On Air state: clients and Companion only
+// send intents, and the browser's own talk updates count as intercom talk.
+// ---------------------------------------------------------------------------
+function isCommentaryPeer(peer) {
+  return Boolean(peer?.kind === "user" && !peer.isBridgePeer && peer.commentary?.config?.enabled);
+}
+
+function findCommentaryPeerForCamFeed(feedId, { exceptSocketId = null } = {}) {
+  if (feedId == null) return null;
+  for (const [socketId, peer] of peers) {
+    if (socketId === exceptSocketId || !isCommentaryPeer(peer)) continue;
+    if (String(peer.commentary.config.camFeedId) === String(feedId)) return { socketId, peer };
+  }
+  return null;
+}
+
+function buildCommentaryClientConfig(peer) {
+  if (!isCommentaryPeer(peer)) return { enabled: false };
+  const { config, state } = peer.commentary;
+  return {
+    enabled: true,
+    pictureFeedId: config.pictureFeedId,
+    extraFeedId: config.extraFeedId,
+    camFeedId: config.camFeedId,
+    camAudio: config.camAudio,
+    camVideoAllowed: config.camFeedId != null && feedVideoAllowed(config.camFeedId),
+    allowLatch: config.allowLatch,
+    state: commentaryStatePayload(config, state),
+  };
+}
+
+// (Re)loads the commentary config for a registered user peer. Keeps the
+// runtime state, but drops a selection whose output is no longer configured.
+function attachCommentaryToPeer(peer) {
+  if (!peer || peer.kind !== "user" || peer.userId == null || peer.isBridgePeer) {
+    if (peer) peer.commentary = null;
+    return;
+  }
+  const user = getUserById(peer.userId);
+  const config = normalizeCommentaryConfig(user || {});
+  if (!config.enabled) {
+    peer.commentary = null;
+    return;
+  }
+  const previous = peer.commentary?.state || createCommentaryState();
+  const selected = previous.selected && config.outputs[previous.selected]?.target ? previous.selected : null;
+  peer.commentary = { config, state: { ...previous, selected } };
+}
+
+function getCommentaryTalkProducers(peer) {
+  return Array.from(peer.producers.values()).filter((producer) => (
+    producer && !producer.closed && producer.kind === "audio" && producer.appData?.type === "talk"
+  ));
+}
+
+function getCommentaryCamProducers(peer, kind) {
+  const camFeedId = peer.commentary?.config?.camFeedId;
+  return Array.from(peer.producers.values()).filter((producer) => (
+    producer && !producer.closed && producer.kind === kind && producer.appData?.type === "feed"
+    && camFeedId != null && String(producer.appData.id) === String(camFeedId)
+  ));
+}
+
+async function setProducerPaused(producer, paused) {
+  try {
+    if (paused && !producer.paused) await producer.pause();
+    else if (!paused && producer.paused) await producer.resume();
+  } catch (error) {
+    console.warn(`[COMMENTARY] Failed to ${paused ? "pause" : "resume"} producer ${producer?.id}:`, error?.message || error);
+  }
+}
+
+async function applyCommentaryRouting(peer, reason) {
+  if (!isCommentaryPeer(peer) || !peers.has(peer.socket?.id)) return;
+  const { config, state } = peer.commentary;
+  const routing = computeCommentaryRouting(config, state);
+  const talking = routing.talkTargets.length > 0;
+  const wasTalking = Boolean(peer.pttTalking);
+  peer.activeTalkTargets = routing.talkTargets;
+  peer.pttTalking = talking;
+  peer.pttStartedAt = talking ? (wasTalking && peer.pttStartedAt ? peer.pttStartedAt : Date.now()) : 0;
+
+  for (const producer of getCommentaryTalkProducers(peer)) {
+    if (talking) syncProducerRecipients({ producer, speakerSocketId: peer.socket.id });
+    await setProducerPaused(producer, !talking);
+  }
+  for (const producer of getCommentaryCamProducers(peer, "audio")) {
+    await setProducerPaused(producer, !routing.camAudioLive);
+  }
+
+  const payload = commentaryStatePayload(config, state);
+  if (talking) {
+    updateCompanionUserState(peer.userId, { lastTarget: routing.talkTargets[0], lastTargets: routing.talkTargets }, {
+      reason,
+      fallbackName: peer.name || null,
+    });
+  }
+  syncPeerCompanionState(peer, { reason });
+  broadcastRuntimeUserStates(reason);
+  peer.socket?.emit("commentary-state", payload);
+}
+
+// Routing changes are applied one after another per peer, so a fast
+// press/release sequence cannot leave producers in the wrong state.
+function queueCommentaryRouting(peer, reason = "commentary") {
+  const run = () => applyCommentaryRouting(peer, reason).catch((error) => {
+    console.error("[COMMENTARY] Routing failed:", error);
+  });
+  peer.commentaryQueue = (peer.commentaryQueue || Promise.resolve()).then(run, run);
+  return peer.commentaryQueue;
+}
+
+function handleCommentaryIntent(peer, intent, reason) {
+  if (!isCommentaryPeer(peer)) return { ok: false, status: 409, error: "Not a commentary position" };
+  const result = applyCommentaryIntent(peer.commentary.config, peer.commentary.state, intent);
+  if (result.error) return { ok: false, status: 409, error: result.error };
+  peer.commentary.state = result.state;
+  if (result.changed) queueCommentaryRouting(peer, reason);
+  return { ok: true, state: commentaryStatePayload(peer.commentary.config, peer.commentary.state) };
+}
+
+function closeForeignCommentaryCamProducers(peer) {
+  const camFeedId = isCommentaryPeer(peer) ? peer.commentary.config.camFeedId : null;
+  const videoAllowed = camFeedId != null && feedVideoAllowed(camFeedId);
+  for (const [id, producer] of peer.producers) {
+    if (producer?.appData?.type !== "feed") continue;
+    const owned = camFeedId != null && String(producer.appData.id) === String(camFeedId);
+    if (owned && (producer.kind !== "video" || videoAllowed)) continue;
+    try { producer.close(); } catch {}
+    peer.producers.delete(id);
+  }
+}
+
+// Applies a changed commentary config to the user's live session.
+function refreshCommentaryForUser(userId, reason = "commentary-config-updated") {
+  const found = findUserPeerByUserId(userId);
+  const peer = found?.peer;
+  if (!peer || peer.isBridgePeer) return;
+  const wasCommentary = isCommentaryPeer(peer);
+  attachCommentaryToPeer(peer);
+  closeForeignCommentaryCamProducers(peer);
+  if (isCommentaryPeer(peer)) {
+    queueCommentaryRouting(peer, reason);
+  } else if (wasCommentary) {
+    peer.activeTalkTargets = [];
+    peer.pttTalking = false;
+    peer.pttStartedAt = 0;
+    for (const producer of getCommentaryTalkProducers(peer)) setProducerPaused(producer, true);
+    syncPeerCompanionState(peer, { reason });
+    broadcastRuntimeUserStates(reason);
+  }
+  peer.socket?.emit("commentary-config-updated", buildCommentaryClientConfig(peer));
+}
+
+// Deleted users, conferences and feeds disappear from running commentary positions.
+function refreshAllCommentary(reason) {
+  for (const peer of peers.values()) {
+    if (isCommentaryPeer(peer)) refreshCommentaryForUser(peer.userId, reason);
+  }
+}
+
+function commentaryFeedGaps(userId) {
+  return areMultipleProductionsEnabled() ? getCommentaryFeedGaps(userId) : [];
+}
+
+function getCommentaryCamFeedsInUse(exceptUserId = null) {
+  return new Map(getAllUsers()
+    .filter(user => Number(user.id) !== Number(exceptUserId) && Number(user.commentary_enabled) && user.commentary_cam_feed_id != null)
+    .map(user => [Number(user.commentary_cam_feed_id), user.name]));
 }
 
 function dispatchTargetAudioCommandToUser(userId, payload, options = {}) {
@@ -2873,6 +3071,7 @@ app.get("/users", requireAdmin, (req, res) => {
   res.json(getAllUsers().map(user => ({
     ...user,
     targetProductionIds: productionIdsByUser.get(user.id) || [],
+    commentaryFeedGaps: commentaryFeedGaps(user.id),
     allowTargetRearrange: canUserRearrangeTargets(user, defaults),
     allowTargetAddRemove: canUserAddRemoveTargets(user, defaults),
   })));
@@ -2893,6 +3092,7 @@ function syncFeedVideoPermissions() {
     }
     peer.socket?.emit('feed-video-permission-updated', { allowed });
   }
+  refreshAllCommentary("commentary-feed-video-updated");
 }
 
 app.put('/admin/feeds/:id/feed-video', requireAdmin, (req, res) => {
@@ -4265,7 +4465,7 @@ function buildAdminStatusSnapshot() {
     });
 
   const feeds = allFeeds.map((feed) => {
-    const found = findFeedPeerByFeedId(feed.id);
+    const found = findFeedPeerByFeedId(feed.id) || findCommentaryPeerForCamFeed(feed.id);
     const peer = found?.peer || null;
     const online = Boolean(peer);
     const isBridge = Boolean(peer?.isBridgePeer);
@@ -6501,6 +6701,43 @@ app.post("/api/v1/client/logout", (req, res) => {
   return res.sendStatus(204);
 });
 
+// Commentary position control for Companion. The same server rules apply as
+// for the browser: A/B exclusive, cough mutes, intercom talk mutes On Air.
+//   { "action": "toggle", "output": "a" | "b" }
+//   { "action": "select", "output": "a" | "b" | "off" }
+//   { "action": "cough", "active": true | false }
+app.post("/api/v1/companion/users/:id/commentary", requireCompanionApiKey, (req, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isFinite(userId)) {
+    return res.status(400).json({ error: "Invalid user id" });
+  }
+  if (!canCompanionControlUser(req.companionAuth, userId)) {
+    return res.status(403).json({ error: "Forbidden for this companion account" });
+  }
+  if (!isCompanionAddressableUserId(userId)) {
+    return res.status(404).json({ error: "User not found" });
+  }
+  const action = String(req.body?.action || "").trim().toLowerCase();
+  if (!["toggle", "select", "cough"].includes(action)) {
+    return res.status(400).json({ error: "action must be toggle, select, or cough" });
+  }
+  const output = req.body?.output == null ? null : String(req.body.output).trim().toLowerCase();
+  if (action !== "cough" && !["a", "b", ...(action === "select" ? ["off"] : [])].includes(output)) {
+    return res.status(400).json({ error: "output must be a or b (or off for select)" });
+  }
+  const found = findUserPeerByUserId(userId);
+  if (!found || found.peer.isBridgePeer) {
+    return res.status(404).json({ error: "user not connected" });
+  }
+  const result = handleCommentaryIntent(found.peer, {
+    type: action,
+    output,
+    active: req.body?.active === true,
+  }, `companion-commentary-${action}`);
+  if (!result.ok) return res.status(result.status || 409).json({ error: result.error });
+  return res.json({ ok: true, state: result.state });
+});
+
 app.post("/api/v1/companion/users/:id/talk", requireCompanionApiKey, async (req, res) => {
   const userId = Number(req.params.id);
   if (!Number.isFinite(userId)) {
@@ -6702,6 +6939,40 @@ app.put('/users/:id/password', requireAdmin, (req, res) => {
   }
 });
 
+app.put('/users/:id/commentary', requireAdmin, (req, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId) || userId < 1) {
+    return res.status(400).json({ error: 'Invalid user id' });
+  }
+  try {
+    const user = getUserById(userId);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    if (user.is_guest_profile || user.is_superadmin) {
+      return res.status(403).json({ error: 'This user cannot be a commentary position' });
+    }
+    const config = normalizeCommentaryConfig(req.body || {});
+    if (config.enabled && user.bridge_enabled) {
+      return res.status(409).json({ error: 'This user is a bridge endpoint. Turn that off first.' });
+    }
+    const feeds = getAllFeeds().map(feed => ({
+      id: feed.id, name: feed.name, videoAllowed: feedVideoAllowed(feed.id), isBridge: Boolean(feed.bridge_enabled),
+    }));
+    const allowedTargets = getBridgeTargetsForUser(userId).map(target => ({ type: target.targetType, id: target.targetId }));
+    const errors = validateCommentaryConfig(config, { feeds, allowedTargets, camFeedsInUse: getCommentaryCamFeedsInUse(userId) });
+    if (errors.length) return res.status(400).json({ error: errors.join('. '), errors });
+    updateUserCommentary(userId, req.body || {});
+    refreshCommentaryForUser(userId);
+    // The picture feed is a managed target: show it and route its media.
+    notifyTargetChange(userId);
+    reconcileAllProducerRecipients();
+    scheduleAdminStatusBroadcast("commentary-updated");
+    res.json({ feedGaps: commentaryFeedGaps(userId) });
+  } catch (err) {
+    console.error('Error updating commentary position:', err);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 app.put('/users/:id/bridge-endpoint', requireAdmin, (req, res) => {
   const userId = Number(req.params.id);
   if (!Number.isInteger(userId) || userId < 1) {
@@ -6716,6 +6987,10 @@ app.put('/users/:id/bridge-endpoint', requireAdmin, (req, res) => {
     }
     if (user.is_superadmin) {
       return res.status(403).json({ error: 'Superadmin cannot be a bridge endpoint' });
+    }
+
+    if (req.body?.enabled && normalizeCommentaryConfig(user).enabled) {
+      return res.status(409).json({ error: 'This user is a commentary position. Turn that off first.' });
     }
 
     const previousTargets = getConfiguredBridgeTargetsForUser(userId);
@@ -6750,6 +7025,9 @@ app.put('/feeds/:id/bridge-endpoint', requireAdmin, (req, res) => {
   try {
     const feed = getAllFeeds().find((entry) => Number(entry.id) === feedId);
     if (!feed) return res.status(404).json({ error: 'Feed not found' });
+    if (req.body?.enabled && getCommentaryCamFeedsInUse().has(feedId)) {
+      return res.status(409).json({ error: `This feed is the comm cam of ${getCommentaryCamFeedsInUse().get(feedId)}` });
+    }
 
     const updated = updateFeedBridgeEndpoint(feedId, req.body || {});
     closeUnconfiguredBridgeVideo();
@@ -6856,6 +7134,7 @@ app.delete("/users/:id", requireAdmin, (req, res) => {
       return res.status(403).json({ error: "Guest profile cannot be deleted" });
     }
     deleteUser(req.params.id);
+    refreshAllCommentary("user-deleted");
     notifyConferenceMembersChanged(null);
     scheduleAdminStatusBroadcast("user-deleted");
     res.sendStatus(204);
@@ -6868,6 +7147,7 @@ app.delete("/feeds/:id", requireAdmin, (req, res) => {
   try {
     const listeners = getUsersForFeed(req.params.id) || [];
     deleteFeed(req.params.id);
+    refreshAllCommentary("feed-deleted");
     listeners.forEach(({ user_id }) => notifyTargetChange(user_id));
     res.sendStatus(204);
   } catch (err) {
@@ -6879,6 +7159,7 @@ app.delete("/feeds/:id", requireAdmin, (req, res) => {
 app.delete("/conferences/:id", requireAdmin, (req, res) => {
   try {
     deleteConference(req.params.id);
+    refreshAllCommentary("conference-deleted");
     notifyConferenceMembersChanged(req.params.id);
     broadcastRuntimeUserStates("conference-deleted");
     res.sendStatus(204);
@@ -8062,7 +8343,7 @@ function resolveProducerRecipientDeliveries({ appData, speakerSocketId }) {
     for (const [sid, peer] of peers) {
       if (sid === speakerSocketId) continue;
       if (!isOperatorPeer(peer)) continue;
-      if (!arePeersInSameActiveProduction(speakerPeer, peer)) continue;
+      if (!arePeersInSameActiveProduction(feedPublisherScope(speakerPeer), peer)) continue;
       const feedIds = new Set(getEffectiveFeedIdsForPeer(peer).map((id) => String(id)));
       if (feedIds.has(String(targetId))) {
         deliveries.push({
@@ -8142,10 +8423,16 @@ function warnIfActiveProducerHasNoRecipients({ producer, speakerSocketId, speake
   })}`);
 }
 
+// A feed is global like a real feed login, even when a commentary position
+// publishes it from inside a production.
+function feedPublisherScope(speakerPeer) {
+  return speakerPeer?.kind === "feed" ? speakerPeer : { ...speakerPeer, productionId: null };
+}
+
 function mayReceiveFeedVideo(producer, speakerPeer, recipientPeer) {
   return canReceiveFeedVideo({
     producer, recipient: recipientPeer, allowed: feedVideoAllowed(producer?.appData?.id),
-    sameProduction: arePeersInSameActiveProduction(speakerPeer, recipientPeer),
+    sameProduction: arePeersInSameActiveProduction(feedPublisherScope(speakerPeer), recipientPeer),
     assignedFeedIds: getEffectiveFeedIdsForPeer(recipientPeer),
   });
 }
@@ -8456,8 +8743,16 @@ io.on("connection", (socket) => {
         updateUserPanelSettings(effectiveId, savedPanelSettings);
       }
       console.log(`[USER] Registered operator ${effectiveName} (${effectiveId}) on socket ${socket.id}`);
+      attachCommentaryToPeer(peer);
       emitPeerTallyState(peer);
     } else if (normalizedKind === "feed") {
+      const commentaryOwner = findCommentaryPeerForCamFeed(effectiveId);
+      if (commentaryOwner) {
+        if (typeof callback === "function") {
+          callback({ error: `This feed is in use as comm cam by ${commentaryOwner.peer.name || "a commentary position"}` });
+        }
+        return;
+      }
       const existingFeed = Array.from(peers.entries()).find(([sid, p]) => (
         sid !== socket.id
         && p?.kind === "feed"
@@ -8563,6 +8858,7 @@ io.on("connection", (socket) => {
           && Object.keys(getUserAudioSettings(peer.userId) || {}).length
           ? getResolvedUserAudioSettings(peer.userId)
           : null,
+        commentary: buildCommentaryClientConfig(peer),
       });
     }
   });
@@ -8633,6 +8929,17 @@ io.on("connection", (socket) => {
     if (!isPersistentUserPeer(peer)) {
       return;
     }
+    if (isCommentaryPeer(peer)) {
+      const intercomTargets = payload.talking ? normalizeRuntimeTalkTargets(payload.targets) : [];
+      if (typeof payload.lockActive === "boolean") {
+        updateCompanionUserState(peer.userId, { talkLocked: payload.lockActive }, {
+          reason: "ptt-state",
+          fallbackName: peer.name || null,
+        });
+      }
+      handleCommentaryIntent(peer, { type: "intercom", targets: intercomTargets }, "commentary-intercom");
+      return;
+    }
 
     const patch = {
       userName: peer.name || null,
@@ -8677,6 +8984,13 @@ io.on("connection", (socket) => {
   socket.on("talk-targets-updated", (payload = {}) => {
     const peer = peers.get(socket.id);
     if (!isOperatorPeer(peer)) {
+      return;
+    }
+    if (isCommentaryPeer(peer)) {
+      handleCommentaryIntent(peer, {
+        type: "intercom",
+        targets: normalizeRuntimeTalkTargets(payload.targets),
+      }, "commentary-intercom");
       return;
     }
 
@@ -8900,6 +9214,13 @@ io.on("connection", (socket) => {
       callback({ error: "Producer not found" });
       return;
     }
+    if (isCommentaryPeer(peer) && producer.kind === "audio"
+      && (producer.appData?.type === "talk" || producer.appData?.type === "feed")) {
+      // On Air routing decides; re-apply it instead of following the client.
+      callback({ ok: true, managed: true });
+      queueCommentaryRouting(peer, "commentary-enforce");
+      return;
+    }
 
     try {
       await producer.pause();
@@ -8921,6 +9242,13 @@ io.on("connection", (socket) => {
       callback({ error: "Producer not found" });
       return;
     }
+    if (isCommentaryPeer(peer) && producer.kind === "audio"
+      && (producer.appData?.type === "talk" || producer.appData?.type === "feed")) {
+      // On Air routing decides; re-apply it instead of following the client.
+      callback({ ok: true, managed: true });
+      queueCommentaryRouting(peer, "commentary-enforce");
+      return;
+    }
 
     try {
       await producer.resume();
@@ -8935,6 +9263,21 @@ io.on("connection", (socket) => {
     }
   });
 
+
+  socket.on("commentary-intent", (intent = {}, callback = () => {}) => {
+    const peer = peers.get(socket.id);
+    const reply = typeof callback === "function" ? callback : () => {};
+    if (!["toggle", "select", "cough"].includes(intent?.type)) {
+      reply({ ok: false, error: "Unsupported intent" });
+      return;
+    }
+    const output = intent.output == null ? null : String(intent.output).toLowerCase();
+    reply(handleCommentaryIntent(peer, {
+      type: intent.type,
+      output,
+      active: intent.active === true,
+    }, `commentary-${intent.type}`));
+  });
 
   socket.on("register-name", (name) => {
     const peer = peers.get(socket.id);
@@ -9406,17 +9749,17 @@ io.on("connection", (socket) => {
             return callback({ error: "Peer not registered" });
           }
 
-          if (!canPublishFeedMedia({ peer, kind, appData, allowed: kind === 'audio' || feedVideoAllowed(peer.feedId) })) {
-            return callback({ error: kind === 'video' && peer.kind === 'feed' && !feedVideoAllowed(peer.feedId)
+          const ownedFeedId = ownedFeedIdForPeer(peer);
+          if (!canPublishFeedMedia({ peer, kind, appData, allowed: kind === 'audio' || feedVideoAllowed(ownedFeedId) })) {
+            return callback({ error: kind === 'video' && ownedFeedId != null && !feedVideoAllowed(ownedFeedId)
               ? 'Feed video is disabled by the administrator' : 'Video is only supported for the assigned browser feed' });
           }
           appData = { ...appData, mediaKind: kind };
 
           if (type === "feed") {
             if (
-              peer.kind !== "feed" ||
-              peer.feedId === null ||
-              String(peer.feedId) !== String(targetId)
+              ownedFeedId === null ||
+              String(ownedFeedId) !== String(targetId)
             ) {
               console.warn(`[PRODUCE] Peer ${socket.id} is not authorized to produce for feed ${targetId}`);
               return callback({ error: "Not authorized to produce for this feed" });
@@ -9424,6 +9767,13 @@ io.on("connection", (socket) => {
           } else if (peer.kind === "feed") {
             console.warn(`[PRODUCE] Feed peer ${socket.id} tried to produce for type ${type}`);
             return callback({ error: "Feeds can only produce their assigned feed" });
+          }
+          const isCommentaryCam = type === "feed" && peer.kind !== "feed";
+          if (isCommentaryCam && findFeedPeerByFeedId(targetId)) {
+            return callback({ error: "The comm cam feed is already connected as a feed login" });
+          }
+          if (isCommentaryCam && findCommentaryPeerForCamFeed(targetId, { exceptSocketId: socket.id })) {
+            return callback({ error: "The comm cam feed is already used by another commentary position" });
           }
 
           const transport = peer.sendTransport;
@@ -9451,8 +9801,11 @@ io.on("connection", (socket) => {
             kind,
             rtpParameters,
             appData,
+            // Comm cam audio only goes out while its On Air output is live.
+            paused: isCommentaryCam && kind === "audio"
+              && !computeCommentaryRouting(peer.commentary.config, peer.commentary.state).camAudioLive,
           });
-          if (kind === 'video' && !feedVideoAllowed(peer.feedId)) {
+          if (kind === 'video' && !feedVideoAllowed(ownedFeedId)) {
             producer.close();
             return callback({ error: 'Feed video is disabled by the administrator' });
           }
@@ -9470,6 +9823,9 @@ io.on("connection", (socket) => {
           // 2️⃣  Send the ID back to the client
           //----------------------------------------------------------------
           callback({ id: producer.id });
+          if (isCommentaryPeer(peer) && kind === "audio" && (type === "talk" || isCommentaryCam)) {
+            queueCommentaryRouting(peer, "commentary-producer");
+          }
 
           //----------------------------------------------------------------
           // 3️⃣  Routing

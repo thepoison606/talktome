@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const { normalize: normalizeUserAudioSettings } = require('../../public/userAudioSettings');
 const bridgeAudioLevels = require('../../public/bridgeAudioLevels');
 const bridgeTalkTrigger = require('../../public/bridgeTalkTrigger');
+const { normalizeCommentaryConfig } = require('./commentaryState');
 const targetColors = new Set(require('../../public/targetColors.json').map(({ value }) => value));
 const { loginNameKey, assertUniqueLoginNames } = require('./loginNames');
 
@@ -250,9 +251,20 @@ function getAllUsers() {
       user_bridge_endpoints.trigger_target_id AS bridge_trigger_target_id,
       user_bridge_endpoints.trigger_targets AS bridge_trigger_targets,
       COALESCE(user_bridge_endpoints.trigger_threshold_db, -45) AS bridge_trigger_threshold_db,
-      user_bridge_endpoints.updated_at AS bridge_updated_at
+      user_bridge_endpoints.updated_at AS bridge_updated_at,
+      COALESCE(user_commentary.enabled, 0) AS commentary_enabled,
+      user_commentary.picture_feed_id AS commentary_picture_feed_id,
+      user_commentary.extra_feed_id AS commentary_extra_feed_id,
+      user_commentary.cam_feed_id AS commentary_cam_feed_id,
+      COALESCE(user_commentary.cam_audio, 'a') AS commentary_cam_audio,
+      user_commentary.onair_a_target AS commentary_onair_a_target,
+      COALESCE(user_commentary.onair_a_label, '') AS commentary_onair_a_label,
+      user_commentary.onair_b_target AS commentary_onair_b_target,
+      COALESCE(user_commentary.onair_b_label, '') AS commentary_onair_b_label,
+      COALESCE(user_commentary.allow_latch, 0) AS commentary_allow_latch
     FROM users
     LEFT JOIN user_bridge_endpoints ON user_bridge_endpoints.user_id = users.id
+    LEFT JOIN user_commentary ON user_commentary.user_id = users.id
     ORDER BY users.is_guest_profile, users.name COLLATE NOCASE
   `).all();
 }
@@ -282,9 +294,20 @@ function getUserById(id) {
       user_bridge_endpoints.trigger_target_id AS bridge_trigger_target_id,
       user_bridge_endpoints.trigger_targets AS bridge_trigger_targets,
       COALESCE(user_bridge_endpoints.trigger_threshold_db, -45) AS bridge_trigger_threshold_db,
-      user_bridge_endpoints.updated_at AS bridge_updated_at
+      user_bridge_endpoints.updated_at AS bridge_updated_at,
+      COALESCE(user_commentary.enabled, 0) AS commentary_enabled,
+      user_commentary.picture_feed_id AS commentary_picture_feed_id,
+      user_commentary.extra_feed_id AS commentary_extra_feed_id,
+      user_commentary.cam_feed_id AS commentary_cam_feed_id,
+      COALESCE(user_commentary.cam_audio, 'a') AS commentary_cam_audio,
+      user_commentary.onair_a_target AS commentary_onair_a_target,
+      COALESCE(user_commentary.onair_a_label, '') AS commentary_onair_a_label,
+      user_commentary.onair_b_target AS commentary_onair_b_target,
+      COALESCE(user_commentary.onair_b_label, '') AS commentary_onair_b_label,
+      COALESCE(user_commentary.allow_latch, 0) AS commentary_allow_latch
     FROM users
     LEFT JOIN user_bridge_endpoints ON user_bridge_endpoints.user_id = users.id
+    LEFT JOIN user_commentary ON user_commentary.user_id = users.id
     WHERE users.id = ?
   `).get(id);
 }
@@ -916,12 +939,26 @@ function getProductionTargets(userId, productionId) {
       ? isUserInProduction(target.targetId, productionId)
       : Boolean(db.prepare('SELECT 1 FROM production_conferences WHERE production_id = ? AND conference_id = ?')
         .get(Number(productionId), target.targetId))) : [];
+  if (isUserInProduction(userId, productionId)) {
+    managed.push(...getConfiguredCommentaryTargetsForUser(userId)
+      .filter(target => Boolean(productionHasFeedStmt.get(Number(productionId), target.targetId))));
+  }
   const colors = new Map(db.prepare(`
     SELECT target_type, target_id, color FROM production_target_colors
     WHERE production_id = ? AND user_id = ?
   `).all(Number(productionId), Number(userId))
     .map(row => [`${row.target_type}:${row.target_id}`, row.color]));
-  return mergeBridgeTargets(manual, managed).map(target => {
+  const targets = mergeBridgeTargets(manual, managed);
+  if (managed.length) {
+    // Managed targets are not in the query above, but have a saved position too.
+    const positions = new Map(db.prepare(`
+      SELECT target_type, target_id, position FROM production_target_order
+      WHERE production_id = ? AND user_id = ?
+    `).all(Number(productionId), Number(userId)).map(row => [`${row.target_type}:${row.target_id}`, row.position]));
+    const position = target => positions.get(`${target.targetType}:${target.targetId}`) ?? Number.MAX_SAFE_INTEGER;
+    targets.sort((a, b) => position(a) - position(b));
+  }
+  return targets.map(target => {
     const color = colors.get(`${target.targetType}:${target.targetId}`);
     return targetColors.has(color) ? { ...target, color } : target;
   });
@@ -1009,6 +1046,39 @@ function getConfiguredBridgeTargetsForUser(userId) {
   });
 }
 
+// The picture feed of a commentary position is a managed target, like the
+// targets of a Bridge trigger: it is shown for the user without a manual
+// assignment (grey in the matrix). The feed must still be in the production.
+function getConfiguredCommentaryTargetsForUser(userId) {
+  const rows = db.prepare(`
+    SELECT f.id AS feedId, f.name AS name
+    FROM user_commentary c
+    JOIN users u ON u.id = c.user_id
+    JOIN feeds f ON f.id IN (c.picture_feed_id, c.extra_feed_id)
+    WHERE c.user_id = ? AND c.enabled = 1 AND u.is_superadmin = 0 AND u.is_guest_profile = 0
+    ORDER BY f.id = c.picture_feed_id DESC
+  `).all(Number(userId));
+  return rows.map(row => ({ targetType: 'feed', targetId: Number(row.feedId), name: row.name, canTalk: false,
+    bridgeManaged: true, commentaryManaged: true }));
+}
+
+const productionHasFeedStmt = db.prepare('SELECT 1 FROM production_feeds WHERE production_id = ? AND feed_id = ?');
+
+// Picture and extra feeds that are missing in a production of the user. The
+// commentator gets no picture there, so Admin shows a hint.
+function getCommentaryFeedGaps(userId) {
+  return db.prepare(`
+    SELECT f.name AS feed, p.name AS production
+    FROM user_commentary c
+    JOIN production_users member ON member.user_id = c.user_id
+    JOIN productions p ON p.id = member.production_id
+    JOIN feeds f ON f.id IN (c.picture_feed_id, c.extra_feed_id)
+    WHERE c.user_id = ? AND c.enabled = 1
+      AND NOT EXISTS (SELECT 1 FROM production_feeds pf WHERE pf.production_id = p.id AND pf.feed_id = f.id)
+    ORDER BY p.name COLLATE NOCASE, f.name COLLATE NOCASE
+  `).all(Number(userId));
+}
+
 function mergeBridgeTargets(manual, managed) {
   const result = new Map(manual.map(target => [`${target.targetType}:${target.targetId}`, target]));
   for (const target of managed) {
@@ -1020,12 +1090,17 @@ function mergeBridgeTargets(manual, managed) {
 
 function getBridgePanelTargetsForUser(userId) {
   const manual = getProductionsForUser(userId).flatMap(production => getProductionTargets(userId, production.id));
-  return mergeBridgeTargets(manual, getConfiguredBridgeTargetsForUser(userId));
+  return mergeBridgeTargets(manual, [...getConfiguredBridgeTargetsForUser(userId), ...getConfiguredCommentaryTargetsForUser(userId)]);
 }
 
 function assertBridgeTargetEditable(userId, targetType, targetId) {
   if (getConfiguredBridgeTargetsForUser(userId).some(target => target.targetType === targetType && target.targetId === Number(targetId))) {
     const error = new Error('Configured by Bridge; change this target in the user’s Bridge configuration');
+    error.statusCode = 409;
+    throw error;
+  }
+  if (getConfiguredCommentaryTargetsForUser(userId).some(target => target.targetType === targetType && target.targetId === Number(targetId))) {
+    const error = new Error('Configured by the commentary position; change the picture feed in the user’s commentary settings');
     error.statusCode = 409;
     throw error;
   }
@@ -1293,6 +1368,12 @@ function exportDatabaseSnapshot() {
       FROM user_bridge_endpoints
       ORDER BY user_id
     `).all(),
+    userCommentary: db.prepare(`
+      SELECT user_id, enabled, picture_feed_id, extra_feed_id, cam_feed_id, cam_audio,
+        onair_a_target, onair_a_label, onair_b_target, onair_b_label, allow_latch, updated_at
+      FROM user_commentary
+      ORDER BY user_id
+    `).all(),
     feedBridgeEndpoints: db.prepare(`
       SELECT
         feed_id,
@@ -1326,6 +1407,7 @@ function importDatabaseSnapshot(snapshot) {
   const userTargetOrder = Array.isArray(snapshot.userTargetOrder) ? snapshot.userTargetOrder : [];
   const userTargetAudioState = Array.isArray(snapshot.userTargetAudioState) ? snapshot.userTargetAudioState : [];
   const userBridgeEndpoints = Array.isArray(snapshot.userBridgeEndpoints) ? snapshot.userBridgeEndpoints : [];
+  const userCommentary = Array.isArray(snapshot.userCommentary) ? snapshot.userCommentary : [];
   const feedBridgeEndpoints = Array.isArray(snapshot.feedBridgeEndpoints) ? snapshot.feedBridgeEndpoints : [];
   const productions = Array.isArray(snapshot.productions) ? snapshot.productions : [];
   const productionUsers = Array.isArray(snapshot.productionUsers) ? snapshot.productionUsers : [];
@@ -1356,6 +1438,7 @@ function importDatabaseSnapshot(snapshot) {
   const restore = db.transaction(() => {
     db.prepare('DELETE FROM browser_sessions').run();
     db.prepare('DELETE FROM user_bridge_endpoints').run();
+    db.prepare('DELETE FROM user_commentary').run();
     db.prepare('DELETE FROM feed_bridge_endpoints').run();
     db.prepare('DELETE FROM production_user_conference').run();
     db.prepare('DELETE FROM production_target_colors').run();
@@ -1681,6 +1764,13 @@ function importDatabaseSnapshot(snapshot) {
       const levels = bridgeAudioLevels.normalize(typeof row.audio_levels === 'string' ? JSON.parse(row.audio_levels) : row.audio_levels);
       updateBridgePortAudioLevel('user', Number(row.user_id), 'input', levels.input);
       updateBridgePortAudioLevel('user', Number(row.user_id), 'output', levels.output);
+    });
+
+    userCommentary.forEach((row) => {
+      // Backup rows carry plain column names; the config reader expects the
+      // commentary_ prefix used by the user queries.
+      const prefixed = Object.fromEntries(Object.entries(row).map(([key, value]) => [`commentary_${key}`, value]));
+      writeUserCommentary(Number(row.user_id), { ...row, ...prefixed }, String(row.updated_at || new Date().toISOString()));
     });
 
     feedBridgeEndpoints.forEach((row) => {
@@ -2076,6 +2166,59 @@ function updateUserBridgeEndpoint(userId, config = {}) {
   return result.changes > 0;
 }
 
+const upsertUserCommentaryStmt = db.prepare(`
+  INSERT INTO user_commentary (
+    user_id, enabled, picture_feed_id, extra_feed_id, cam_feed_id, cam_audio,
+    onair_a_target, onair_a_label, onair_b_target, onair_b_label, allow_latch, updated_at
+  )
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(user_id) DO UPDATE SET
+    enabled = excluded.enabled,
+    picture_feed_id = excluded.picture_feed_id,
+    extra_feed_id = excluded.extra_feed_id,
+    cam_feed_id = excluded.cam_feed_id,
+    cam_audio = excluded.cam_audio,
+    onair_a_target = excluded.onair_a_target,
+    onair_a_label = excluded.onair_a_label,
+    onair_b_target = excluded.onair_b_target,
+    onair_b_label = excluded.onair_b_label,
+    allow_latch = excluded.allow_latch,
+    updated_at = excluded.updated_at
+`);
+
+const feedExistsStmt = db.prepare('SELECT 1 FROM feeds WHERE id = ?');
+
+// Stores a commentary position config (already validated by the caller).
+// Feed ids that no longer exist are stored as NULL so foreign keys hold.
+function writeUserCommentary(userId, config, updatedAt = new Date().toISOString()) {
+  const normalized = normalizeCommentaryConfig(config);
+  const feedOrNull = id => (id != null && feedExistsStmt.get(id) ? id : null);
+  const targetJson = target => (target ? JSON.stringify(target) : null);
+  upsertUserCommentaryStmt.run(
+    Number(userId),
+    normalized.enabled ? 1 : 0,
+    feedOrNull(normalized.pictureFeedId),
+    feedOrNull(normalized.extraFeedId),
+    feedOrNull(normalized.camFeedId),
+    normalized.camAudio,
+    targetJson(normalized.outputs.a.target),
+    String(config.onAirALabel ?? config.onair_a_label ?? '').trim().slice(0, 24),
+    targetJson(normalized.outputs.b.target),
+    String(config.onAirBLabel ?? config.onair_b_label ?? '').trim().slice(0, 24),
+    normalized.allowLatch ? 1 : 0,
+    updatedAt
+  );
+  return normalized;
+}
+
+function updateUserCommentary(userId, config = {}) {
+  const numericUserId = Number(userId);
+  if (!Number.isInteger(numericUserId) || numericUserId < 1) {
+    throw new Error('Invalid user id');
+  }
+  return writeUserCommentary(numericUserId, config);
+}
+
 function updateFeedBridgeEndpoint(feedId, config = {}) {
   const numericFeedId = Number(feedId);
   if (!Number.isInteger(numericFeedId) || numericFeedId < 1) {
@@ -2148,7 +2291,15 @@ function updateUserLastOnline(userId, at = new Date().toISOString()) {
   return result.changes > 0;
 }
 
+// On Air targets are stored as JSON, so no foreign key clears them.
+function clearCommentaryTarget(type, id) {
+  for (const column of ['onair_a_target', 'onair_b_target']) {
+    db.prepare(`UPDATE user_commentary SET ${column} = NULL WHERE ${column} = ?`).run(JSON.stringify({ type, id: Number(id) }));
+  }
+}
+
 function deleteUser(userId) {
+  clearCommentaryTarget('user', userId);
   db.prepare('DELETE FROM production_user_conference WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM production_target_order WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM production_user_targets WHERE user_id = ?').run(userId);
@@ -2160,11 +2311,13 @@ function deleteUser(userId) {
   db.prepare('DELETE FROM user_target_order WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM user_conference WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM user_bridge_endpoints WHERE user_id = ?').run(userId);
+  db.prepare('DELETE FROM user_commentary WHERE user_id = ?').run(userId);
   db.prepare('DELETE FROM users WHERE id = ?').run(userId);
 }
 
 function deleteConference(confId) {
   const tx = db.transaction((id) => {
+    clearCommentaryTarget('conference', id);
     db.prepare('DELETE FROM production_user_conference WHERE conference_id = ?').run(id);
     db.prepare('DELETE FROM production_conferences WHERE conference_id = ?').run(id);
     db.prepare("DELETE FROM production_target_order WHERE target_type = 'conference' AND target_id = ?").run(id);
@@ -2358,11 +2511,13 @@ const updateUserTargetOrder = db.transaction((userId, items) => {
 });
 
 function getFeedIdsForUser(userId) {
-  return db.prepare('SELECT feed_id FROM user_feed_targets WHERE user_id = ?').all(userId).map(row => row.feed_id);
+  const ids = db.prepare('SELECT feed_id FROM user_feed_targets WHERE user_id = ?').all(userId).map(row => row.feed_id);
+  const managed = getConfiguredCommentaryTargetsForUser(userId).map(target => target.targetId);
+  return [...new Set([...ids, ...managed])];
 }
 
 function getProductionFeedIdsForUser(userId, productionId) {
-  return db.prepare(`
+  const ids = db.prepare(`
     SELECT target.target_id AS feed_id
     FROM production_user_targets target
     JOIN production_feeds available
@@ -2373,6 +2528,12 @@ function getProductionFeedIdsForUser(userId, productionId) {
       AND target.target_type = 'feed'
     ORDER BY target.target_id
   `).all(Number(productionId), Number(userId)).map((row) => row.feed_id);
+  const managed = isUserInProduction(userId, productionId)
+    ? getConfiguredCommentaryTargetsForUser(userId)
+      .filter(target => Boolean(productionHasFeedStmt.get(Number(productionId), target.targetId)))
+      .map(target => target.targetId)
+    : [];
+  return [...new Set([...ids, ...managed])].sort((a, b) => a - b);
 }
 
 function getUsersForFeed(feedId) {
@@ -2545,6 +2706,8 @@ module.exports = {
   updateUserTargetRearrangePermission,
   updateUserTargetAddRemovePermission,
   getBridgeEndpointsForDevice,
+  updateUserCommentary,
+  getCommentaryFeedGaps,
   getBridgePortAudioLevels,
   updateBridgePortAudioLevel,
   getFeedBridgeEndpointsForDevice,

@@ -44,3 +44,16 @@ test('feed overrides inherit defaults and may explicitly enable or disable video
   assert.equal(canPublishFeedMedia({ kind: 'audio', allowed: false }), true);
   assert.equal(canReceiveFeedVideo({ allowed: false, producer: { kind: 'video', appData: { type: 'feed', id: 1 } }, recipient: { kind: 'user', feedVideo: true }, sameProduction: true, assignedFeedIds: [1] }), false);
 });
+
+test('a commentary position may publish video only for its own comm cam feed', () => {
+  const { ownedFeedIdForPeer } = require('../src/server/feedVideoPolicy');
+  const commentator = { kind: 'user', feedVideo: true, commentary: { config: { enabled: true, camFeedId: 9 } } };
+  const args = { allowed: true, peer: commentator, kind: 'video', appData: { type: 'feed', id: 9 } };
+  assert.equal(ownedFeedIdForPeer(commentator), 9);
+  assert(canPublishFeedMedia(args));
+  assert.equal(canPublishFeedMedia({ ...args, appData: { type: 'feed', id: 7 } }), false);
+  assert.equal(canPublishFeedMedia({ ...args, peer: { ...commentator, commentary: { config: { enabled: false, camFeedId: 9 } } } }), false);
+  assert.equal(canPublishFeedMedia({ ...args, peer: { ...commentator, kind: 'guest' } }), false);
+  assert.equal(canPublishFeedMedia({ ...args, peer: { ...commentator, feedVideo: false } }), false);
+  assert.equal(ownedFeedIdForPeer({ kind: 'user' }), null);
+});
