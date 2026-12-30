@@ -20,6 +20,9 @@
     const preview = doc.getElementById('feed-video-preview');
     const senderStatus = doc.getElementById('feed-video-status');
     let senderAllowed = false;
+    let publishFeedOverride = null; // comm cam feed of a commentary position
+    const publishFeedId = () => publishFeedOverride
+      ?? (getSession()?.kind === 'feed' ? getSession().feedId ?? null : null);
     let cameraStream = null, videoProducer = null, sendGeneration = 0;
     let selectedCamera = ''; // Intentionally off after each page load; never silently enable a camera.
     let cameras = [], pickerGeneration = 0, pickerBusy = false, cameraProbe = null;
@@ -95,7 +98,7 @@
     }
 
     async function openCameraPicker() {
-      if (!enabled || !senderAllowed || sourceButton.disabled || getSession()?.kind !== 'feed' || cameraPicker.open) return;
+      if (!enabled || !senderAllowed || sourceButton.disabled || publishFeedId() == null || cameraPicker.open) return;
       const generation = ++pickerGeneration;
       pickerBusy = true; cameraChoices.replaceChildren();
       cameraPickerStatus.textContent = 'Loading cameras…';
@@ -144,7 +147,7 @@
 
     async function startSending() {
       stopSending();
-      if (!enabled || !senderAllowed || !selectedCamera || getSession()?.kind !== 'feed' || !isStreaming()) {
+      if (!enabled || !senderAllowed || !selectedCamera || publishFeedId() == null || !isStreaming()) {
         if (!senderAllowed) setSenderStatus('Video disabled by administrator — audio only');
         return;
       }
@@ -164,7 +167,7 @@
         if (!track) throw new Error('No camera video track available');
         const created = await getSendTransport().produce({ track, stopTracks: false,
           encodings: [{ maxBitrate: 1200000, maxFramerate: 15 }],
-          appData: { type: 'feed', id: getSession().feedId },
+          appData: { type: 'feed', id: publishFeedId() },
         });
         if (generation !== sendGeneration || !isStreaming()) {
           if (socket.connected) socket.emit('producer-close', { producerId: created.id }, () => {});
@@ -205,6 +208,30 @@
       }
     }
 
+    // Commentary position: the camera is chosen in the client settings, like
+    // the microphone, instead of the feed banner's picker.
+    function setCamera(deviceId) {
+      const next = deviceId ? String(deviceId) : '';
+      if (next === selectedCamera) return;
+      selectedCamera = next;
+      updateSourceLabel();
+      if (isStreaming()) startSending(); else stopSending();
+    }
+    async function listCameras() {
+      await refreshCameras();
+      return cameras.map(camera => ({ deviceId: camera.deviceId, label: camera.label }));
+    }
+
+    // Commentary position: publish the camera as the given feed (null stops).
+    function setPublishFeed(feedId, allowed) {
+      const next = feedId == null ? null : Number(feedId);
+      const changed = next !== publishFeedOverride;
+      publishFeedOverride = next;
+      if (changed) stopSending();
+      setAllowed(next != null && allowed === true);
+      if (changed && senderAllowed && isStreaming()) startSending();
+    }
+
     function closeReception(state) {
       state.token++;
       state.pending = false; state.suspended = false;
@@ -218,12 +245,20 @@
       if (consumer) { closeRemote(consumer.id); closeLocal(consumer); }
     }
     function shouldReceive(state) {
-      return enabled && state.expanded && state.payload && !isStopped(state.key)
-        && state.row?.isConnected && !state.row.classList.contains('layer-hidden')
+      const visible = state.pinned
+        ? state.pinned.isConnected !== false
+        : state.expanded && state.row?.isConnected && !state.row.classList.contains('layer-hidden');
+      return enabled && visible && state.payload && !isStopped(state.key)
         && !doc.hidden && !pageSuspended && getRecvTransport() && !getRecvTransport().closed;
     }
     function render(state) {
-      if (!state.row) return;
+      if (state.pinned && state.panel) {
+        state.panel.hidden = false;
+        state.message.textContent = state.error || (!state.payload ? 'No picture'
+          : isStopped(state.key) ? 'Feed stopped' : state.consumer ? '' : 'Connecting video…');
+        state.message.hidden = !state.message.textContent;
+      }
+      if (!state.row || !state.button) return;
       const available = Boolean(state.payload);
       state.button.textContent = available ? '📺' : '🎧';
       state.button.setAttribute('role', available ? 'button' : 'img');
@@ -232,8 +267,8 @@
       else state.button.removeAttribute('aria-expanded');
       state.button.title = available ? (state.expanded ? 'Hide video' : 'Show video') : 'Audio feed';
       state.button.setAttribute('aria-label', `${state.button.title}: ${state.name}`);
-      state.panel.hidden = !available || !state.expanded;
-      state.row.classList.toggle('feed-video-expanded', available && state.expanded);
+      if (!state.pinned) state.panel.hidden = !available || !state.expanded;
+      state.row.classList.toggle('feed-video-expanded', available && state.expanded && !state.pinned);
       state.row.classList.toggle('feed-video-available', available);
       state.message.textContent = state.error || (isStopped(state.key) ? 'Feed stopped' : state.consumer ? '' : 'Connecting video…');
       state.message.hidden = !state.message.textContent;
@@ -293,7 +328,7 @@
       releaseVideoTransport();
       for (const state of feeds.values()) {
         if (shouldReceive(state)) receive(state);
-        else if ((doc.hidden || pageSuspended) && state.consumer && state.expanded && !isStopped(state.key)) {
+        else if ((doc.hidden || pageSuspended) && state.consumer && (state.expanded || state.pinned) && !isStopped(state.key)) {
           if (!state.suspended) {
             state.suspended = true;
             state.video.srcObject = null;
@@ -308,21 +343,62 @@
         render(state);
       }
     }
-    function attachTarget(row, key, name) {
-      if (!enabled) return;
+    function stateFor(key) {
       let state = feeds.get(key);
       if (!state) {
         state = { key, token: 0, expanded: false, payload: null, consumer: null, pending: false };
         feeds.set(key, state);
       }
+      return state;
+    }
+    function attachTarget(row, key, name) {
+      if (!enabled) return;
+      const state = stateFor(key);
       state.row = row; state.name = name;
+      ensureElements(state);
+      if (state.clickRow !== row) {
+        row.addEventListener('click', event => {
+          if (event.defaultPrevented || event.target?.closest?.('button, input, select, textarea, a, [role="button"]')) return;
+          state.toggleVideo(event);
+        });
+        state.clickRow = row;
+      }
+      row.querySelector('.feed-icon').replaceWith(state.button);
+      if (!state.pinned) row.prepend(state.panel);
+      render(state);
+    }
+    // Shows a feed's video in a fixed container (the commentary picture),
+    // independent of the row's expanded state and target layer.
+    function pin(key, container, name = '') {
+      if (!enabled || !key || !container) return;
+      // One feed per container; other containers keep their pinned feed.
+      for (const other of feeds.values()) if (other.pinned === container && other.key !== key) unpin(other.key);
+      const state = stateFor(key);
+      if (!state.name) state.name = name;
+      ensureElements(state);
+      state.pinned = container; state.expanded = false;
+      container.append(state.panel);
+      render(state); syncVisibility();
+    }
+    function unpin(key) {
+      const state = feeds.get(key);
+      if (!state?.pinned) return;
+      state.pinned = null;
+      closeReception(state);
+      if (state.row?.isConnected) state.row.prepend(state.panel);
+      else state.panel?.remove();
+      render(state); syncVisibility();
+    }
+    function ensureElements(state) {
+      const key = state.key;
+      const name = state.name || key;
       if (!state.button) {
         state.button = doc.createElement('div');
         state.button.className = 'feed-icon feed-video-toggle';
         state.button.addEventListener('pointerdown', event => event.stopPropagation());
         const toggleVideo = event => {
           event.stopPropagation();
-          if (!state.payload) return;
+          if (!state.payload || state.pinned) return;
           state.expanded = !state.expanded; state.error = '';
           render(state); onLayoutChange(key); syncVisibility();
         };
@@ -359,15 +435,6 @@
         state.message = doc.createElement('span'); state.message.setAttribute('role', 'status');
         state.panel.append(state.video, state.message);
       }
-      if (state.clickRow !== row) {
-        row.addEventListener('click', event => {
-          if (event.defaultPrevented || event.target?.closest?.('button, input, select, textarea, a, [role="button"]')) return;
-          state.toggleVideo(event);
-        });
-        state.clickRow = row;
-      }
-      row.querySelector('.feed-icon').replaceWith(state.button);
-      row.prepend(state.panel); render(state);
     }
     function announce(payload) {
       if (!isVideo(payload)) return false;
@@ -399,7 +466,7 @@
     }
     function pruneTargets(allowedKeys) {
       for (const [key, state] of feeds) {
-        if (allowedKeys.has(key)) continue;
+        if (allowedKeys.has(key) || state.pinned) continue;
         closeReception(state); feeds.delete(key);
       }
       if (![...feeds.values()].some(shouldReceive)) releaseVideoTransport();
@@ -439,7 +506,7 @@
     doc.addEventListener('visibilitychange', syncVisibility);
     doc.defaultView?.addEventListener('pagehide', () => { pageSuspended = true; syncVisibility(); });
     doc.defaultView?.addEventListener('pageshow', () => { pageSuspended = false; syncVisibility(); });
-    return { setAllowed, startSending, stopSending, attachTarget, announce, removeProducer, reconcile,
+    return { setAllowed, setPublishFeed, setCamera, listCameras, pin, unpin, startSending, stopSending, attachTarget, announce, removeProducer, reconcile,
       pruneTargets, syncVisibility, resetReceiving, consumerClosed,
       hasExpanded: () => Array.from(feeds.values()).some(s => s.payload && s.expanded && s.row?.isConnected) };
   }

@@ -329,6 +329,8 @@ let playConnectionSoundsEnabled = hasServerDefaultClientSetting('playConnectionS
   : true;
 let audioProcessingReinitializePending = false;
 let refreshTalkProducerForAudioProcessingChange = null;
+// A commentary position keeps its microphone open; set up with the commentary view.
+const commentaryMic = { keepsOpen: () => false, check: () => {} };
 let ensureWarmTalkProducerAfterMicAccess = () => Promise.resolve(null);
 let leftHandModeEnabled = hasServerDefaultClientSetting('leftHandMode')
   ? serverDefaultClientSettings.leftHandMode === true
@@ -2235,8 +2237,10 @@ function stopInputMonitor() {
   }
 
   if (producer && !producer.closed) {
-    if (micTrack) micTrack.enabled = false;
-    if (userProcessingChain?.outputTrack) userProcessingChain.outputTrack.enabled = false;
+    if (!commentaryMic.keepsOpen()) {
+      if (micTrack) micTrack.enabled = false;
+      if (userProcessingChain?.outputTrack) userProcessingChain.outputTrack.enabled = false;
+    }
     destroyUserMeterMonitorChain();
     return;
   }
@@ -3138,7 +3142,7 @@ async function warmReceiveAudioSession(reason = 'receive-audio-session') {
   if (!shouldKeepReceiveAudioSessionWarm()) return micTrack;
   if (!navigator.mediaDevices?.getUserMedia) return micTrack;
   if (micTrack?.readyState === 'live') {
-    if (!settingsMenuOpen && !(voiceTriggerEnabled && isOperatorSession())) {
+    if (!settingsMenuOpen && !(voiceTriggerEnabled && isOperatorSession()) && !commentaryMic.keepsOpen()) {
       try { micTrack.enabled = false; } catch {}
     }
     keepMicTrackWarmForReceiveAudio(reason);
@@ -3565,6 +3569,7 @@ document.addEventListener("DOMContentLoaded", () => {
       clientLocalStorage.setItem('audioQualityProfile', qualitySelect.value);
       persistUserAudioSettingsHandler();
       cleanupMicTrack();
+      commentaryMic.check();
       if (voiceTriggerEnabled) {
         startVoiceTriggerMonitoring();
       }
@@ -3674,6 +3679,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     } else {
       cleanupMicTrack();
+      commentaryMic.check();
       if (voiceTriggerEnabled) {
         startVoiceTriggerMonitoring();
       }
@@ -3940,10 +3946,13 @@ document.addEventListener("DOMContentLoaded", () => {
   const stoppedFeedKeys = new Set();
   const listenOnlyConferenceKeys = new Set();
   const activeFeedKeys = new Set();
+  let commentaryView = null;
+  const commentaryMediaReady = () => Boolean(commentaryView?.isActive() && mediaInitialized
+    && sendTransport && !sendTransport.closed);
   const feedVideo = window.TalktomeFeedVideo.createController({
     socket, getSession: () => session, getDevice: () => device,
     getSendTransport: () => sendTransport, getRecvTransport: () => recvTransport,
-    isStreaming: () => feedStreaming, isStopped: key => stoppedFeedKeys.has(key),
+    isStreaming: () => feedStreaming || commentaryMediaReady(), isStopped: key => stoppedFeedKeys.has(key),
     enabled: !remotePanel,
     onLayoutChange: (anchorKey) => {
       const list = document.getElementById('targets-list');
@@ -3962,6 +3971,313 @@ document.addEventListener("DOMContentLoaded", () => {
 
   socket.on('feed-video-permission-updated', ({ allowed } = {}) => {
     if (session?.kind === 'feed') feedVideo.setAllowed(allowed === true);
+  });
+
+  // ---- Commentary position -------------------------------------------------
+  // The server owns the On Air state. This client only sends intents, shows
+  // the pushed state, keeps its talk stream running (the server forwards or
+  // blocks it) and publishes the comm cam feed.
+  commentaryView = remotePanel || !window.TalktomeCommentary ? null : window.TalktomeCommentary.createView({
+    doc: document,
+    feedVideo,
+    onIntent: sendCommentaryIntent,
+    onLayoutChange: () => { updateTargetLayerControls(); schedulePttButtonSizing(); },
+    onToggleWindow: () => setCommentaryPictureMode('window'),
+    onModeChange: (mode) => {
+      const select = document.getElementById('commentary-picture-mode');
+      if (select) select.value = mode;
+    },
+  });
+  if (commentaryView) {
+    window.TalktomeCommentary.createTopbarAutoHide({
+      doc: document,
+      bar: document.querySelector('.session-bar'),
+      isPinnedOpen: () => settingsMenuOpen,
+    });
+  }
+  let commentaryCamAudio = null; // { producer, feedId, sourceTrack }
+  let commentaryCamAudioPending = false;
+
+  function commentaryActive() {
+    return Boolean(commentaryView?.isActive());
+  }
+
+  function commentaryLatchBlocked() {
+    return commentaryActive() && !commentaryView.allowLatch();
+  }
+
+  function sendCommentaryIntent(intent) {
+    if (!socket.connected) return;
+    socket.emit('commentary-intent', intent, (response = {}) => {
+      if (response?.state) commentaryView?.setState(response.state);
+    });
+  }
+
+  // Commentary mode: the comm cam is chosen in the settings, like the
+  // microphone, and remembered on this device.
+  const COMMENTARY_CAMERA_STORAGE_KEY = 'commentaryCameraId';
+  const commentaryCameraSelect = document.getElementById('commentary-camera-select');
+  const commentaryCameraSelector = document.getElementById('commentary-camera-selector');
+  const savedCommentaryCamera = () => {
+    try { return clientLocalStorage.getItem(COMMENTARY_CAMERA_STORAGE_KEY) || ''; } catch { return ''; }
+  };
+
+  async function refreshCommentaryCameraSelect() {
+    if (!commentaryCameraSelect || !commentaryCameraSelector) return;
+    const show = commentaryActive() && commentaryView.config()?.camFeedId != null;
+    commentaryCameraSelector.hidden = !show;
+    if (!show) return;
+    const cameras = await feedVideo.listCameras().catch(() => []);
+    const saved = savedCommentaryCamera();
+    const options = [['', 'Off'], ['default', 'Default camera'],
+      ...cameras.map((camera, index) => [camera.deviceId, camera.label || `Camera ${index + 1}`])];
+    if (saved && !options.some(([value]) => value === saved)) options.push([saved, 'Saved camera (unavailable)']);
+    commentaryCameraSelect.replaceChildren(...options.map(([value, label]) => {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      return option;
+    }));
+    commentaryCameraSelect.value = saved;
+  }
+
+  commentaryCameraSelect?.addEventListener('change', () => {
+    const value = commentaryCameraSelect.value;
+    try { clientLocalStorage.setItem(COMMENTARY_CAMERA_STORAGE_KEY, value); } catch {}
+    feedVideo.setCamera(value);
+  });
+  document.querySelector('.settings-trigger')?.addEventListener('click', () => {
+    refreshCommentaryCameraSelect().catch(() => {});
+  });
+  navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+    refreshCommentaryCameraSelect().catch(() => {});
+  });
+
+  // Commentary mode: the main picture can open in a separate browser window
+  // (e.g. on another screen). Browsers only open windows on a click, so after
+  // a reload the picture always starts docked.
+  const commentaryPictureModeSelect = document.getElementById('commentary-picture-mode');
+  function setCommentaryPictureMode(value) {
+    const mode = commentaryView?.setPictureMode(value) || 'docked';
+    if (commentaryPictureModeSelect) commentaryPictureModeSelect.value = mode;
+    if (value === 'window' && mode !== 'window') {
+      window.alert('The browser blocked the separate window. Allow pop-ups for this page and try again.');
+    }
+  }
+  // Runs in the click/change itself, so the browser allows the new window.
+  commentaryPictureModeSelect?.addEventListener('change', () => setCommentaryPictureMode(commentaryPictureModeSelect.value));
+
+  // Shortcuts for On Air A/B (toggle) and Cough (hold), set in the shortcut
+  // settings like the target shortcuts.
+  function commentaryHotkeyDescriptors() {
+    if (!commentaryActive()) return [];
+    const outputs = commentaryView.state()?.outputs || {};
+    const list = [];
+    for (const output of ['a', 'b']) {
+      if (outputs[output] && !outputs[output].available) continue;
+      list.push({
+        identity: `commentary:${output}`,
+        kind: 'commentary',
+        label: outputs[output]?.label || `On Air ${output.toUpperCase()}`,
+        kindLabel: 'On Air',
+      });
+    }
+    list.push({ identity: 'commentary:cough', kind: 'commentary', label: 'Cough', kindLabel: 'Commentary' });
+    return list;
+  }
+
+  // The held cough key is tracked on its own: rebuilding the target list or
+  // losing the window focus forgets pressed keys, and nobody may stay muted.
+  let commentaryCoughKey = null;
+  function setCommentaryCoughKey(bindingId) {
+    if (Boolean(commentaryCoughKey) === Boolean(bindingId)) return;
+    commentaryCoughKey = bindingId;
+    sendCommentaryIntent({ type: 'cough', active: Boolean(bindingId) });
+    document.getElementById('commentary-cough')?.classList.toggle('pressed', Boolean(bindingId));
+  }
+  window.addEventListener('blur', () => setCommentaryCoughKey(null));
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') setCommentaryCoughKey(null);
+  });
+
+  // A short connection loss must not take a commentator off air: the server
+  // starts a new session without a selection, so this page selects its output
+  // again. After a longer loss or a reload, On Air stays off.
+  const COMMENTARY_RESUME_MS = 60000;
+  let commentaryResume = null;
+  function noteCommentaryDisconnect() {
+    const current = commentaryActive() ? commentaryView.state() : null;
+    commentaryCoughKey = null;
+    if (!current?.selected) return;
+    commentaryResume ??= { output: current.selected, until: Date.now() + COMMENTARY_RESUME_MS };
+    commentaryView.setState({ ...current, live: null, mutedBy: 'connection', cough: false });
+  }
+  function resumeCommentaryOnAir() {
+    const resume = commentaryResume;
+    commentaryResume = null;
+    if (!resume || Date.now() > resume.until || !commentaryActive()) return;
+    const current = commentaryView.state();
+    if (current?.selected || !current?.outputs?.[resume.output]?.available) return;
+    sendCommentaryIntent({ type: 'select', output: resume.output });
+  }
+
+  function handleCommentaryHotkey(identity, pressed, bindingId) {
+    const action = String(identity || '').replace(/^commentary:/, '');
+    if (action === 'cough') {
+      setCommentaryCoughKey(pressed ? bindingId : null);
+    } else if (pressed && (action === 'a' || action === 'b')) {
+      sendCommentaryIntent({ type: 'toggle', output: action });
+    }
+  }
+
+  // Commentary mode: REPLY takes the last slot of the target list instead of
+  // its own bar. The list is rebuilt on every render, so this runs after each.
+  function placeCommentaryReply() {
+    const list = document.getElementById('targets-list');
+    const replyBar = document.querySelector('.reply-bar');
+    if (!list || !btnReply || !replyBar) return;
+    let slot = list.querySelector(':scope > li.commentary-reply-slot');
+    if (commentaryActive()) {
+      if (!slot) {
+        slot = document.createElement('li');
+        slot.className = 'commentary-reply-slot';
+      }
+      if (btnReply.parentNode !== slot) slot.append(btnReply);
+      list.append(slot);
+    } else {
+      if (btnReply.parentNode !== replyBar) replyBar.prepend(btnReply);
+      slot?.remove();
+    }
+  }
+
+  function applyCommentaryConfig(config) {
+    if (!commentaryView) return;
+    const active = Boolean(config?.enabled) && session?.kind === 'user';
+    commentaryView.apply(active ? config : { enabled: false });
+    const floatingSetting = document.getElementById('commentary-floating-setting');
+    if (floatingSetting) floatingSetting.hidden = !active;
+    // A config update must not close an open separate window.
+    if (!active) commentaryView.setPictureMode('docked');
+    if (commentaryPictureModeSelect) commentaryPictureModeSelect.value = commentaryView.pictureMode();
+    refreshTargetHotkeyUi();
+    feedVideo.setCamera(active && config.camFeedId != null ? savedCommentaryCamera() : '');
+    refreshCommentaryCameraSelect().catch(() => {});
+    placeCommentaryReply();
+    updateTargetLayerControls();
+    document.body.classList.toggle('commentary-no-latch', commentaryLatchBlocked());
+    if (active) {
+      if (voiceTriggerEnabled) setVoiceTriggerEnabled(false, { persist: false });
+      if (commentaryLatchBlocked() && hasActiveTalkLocks()) handleStopTalking({ suppressLockRestore: true });
+      ensureCommentaryMicLive('commentary-config');
+    } else {
+      syncCommentaryCamAudio().catch(() => {});
+    }
+    updateVoiceTriggerControlsState?.();
+  }
+
+  // Keeps the talk producer and mic running for a commentary position. The
+  // server pauses forwarding whenever nothing may be heard. A stopped or
+  // changed microphone needs a new producer.
+  async function ensureCommentaryMicLive(reason = 'commentary') {
+    if (!commentaryActive() || !mediaInitialized) return;
+    if (producer && !producer.closed && (micTrack?.readyState !== 'live' || producer.track?.readyState !== 'live')) {
+      const replaced = producer;
+      producer = null; // the new one is only created when there is none
+      notifyServerProducerClosed(replaced.id, { context: 'commentary-mic-replaced' });
+      replaced.close();
+    }
+    const talkProducer = producer && !producer.closed ? producer : await ensureWarmTalkProducer(reason);
+    if (!commentaryActive() || !talkProducer || talkProducer.closed) return;
+    if (micTrack) micTrack.enabled = true;
+    if (userProcessingChain?.outputTrack) userProcessingChain.outputTrack.enabled = true;
+    try { if (talkProducer.paused) talkProducer.resume(); } catch {}
+    await syncCommentaryCamAudio();
+  }
+
+  function isCommentaryMicLive() {
+    return Boolean(producer && !producer.closed && !producer.paused && producer.track?.readyState === 'live' && producer.track.enabled
+      && micTrack?.readyState === 'live' && micTrack.enabled);
+  }
+
+  // Many actions switch the microphone off for normal users: closing the
+  // settings, another device or audio profile, an unplugged headset. A
+  // commentator may be on air, so check every second and repair it. If that
+  // fails, the view says so instead of showing a red button without sound.
+  let commentaryMicCheckRunning = false;
+  let commentaryMicFailures = 0;
+  async function checkCommentaryMic() {
+    if (commentaryMicCheckRunning || !commentaryActive() || !commentaryMediaReady()) return;
+    commentaryMicCheckRunning = true;
+    try {
+      if (!isCommentaryMicLive()) await ensureCommentaryMicLive('commentary-mic-check');
+    } catch (error) {
+      console.warn('Commentary microphone could not be restarted:', error);
+    } finally {
+      commentaryMicCheckRunning = false;
+    }
+    commentaryMicFailures = isCommentaryMicLive() ? 0 : commentaryMicFailures + 1;
+    commentaryView.setMicAvailable(commentaryMicFailures < 3);
+  }
+  commentaryMic.keepsOpen = commentaryActive;
+  commentaryMic.check = () => { checkCommentaryMic(); };
+  if (commentaryView) setInterval(checkCommentaryMic, 1000);
+
+  function closeCommentaryCamAudio() {
+    const current = commentaryCamAudio;
+    commentaryCamAudio = null;
+    if (!current) return;
+    if (!current.producer.closed) {
+      notifyServerProducerClosed(current.producer.id, { context: 'commentary-cam-audio' });
+      try { current.producer.close(); } catch {}
+    }
+    try { current.track?.stop(); } catch {}
+  }
+
+  // The comm cam feed carries a copy of the mic. The server keeps it paused
+  // unless the On Air output selected for the comm cam is live.
+  async function syncCommentaryCamAudio() {
+    const config = commentaryView?.config();
+    const feedId = commentaryActive() && config?.camFeedId != null ? Number(config.camFeedId) : null;
+    const sourceTrack = producer && !producer.closed ? producer.track : null;
+    const current = commentaryCamAudio;
+    if (current && (current.feedId !== feedId || current.sourceTrack !== sourceTrack || current.producer.closed)) {
+      closeCommentaryCamAudio();
+    }
+    if (feedId == null || !sourceTrack || commentaryCamAudio || commentaryCamAudioPending) return;
+    if (!sendTransport || sendTransport.closed) return;
+    commentaryCamAudioPending = true;
+    let track = null;
+    try {
+      const profile = QUALITY_PROFILES[currentQualityKey()] || QUALITY_PROFILES['low-latency'];
+      track = sourceTrack.clone();
+      track.enabled = true;
+      const created = await sendTransport.produce({
+        track,
+        appData: { type: 'feed', id: feedId },
+        codecOptions: profile?.codecOptions ? { ...profile.codecOptions } : undefined,
+        encodings: profile?.encodings ? profile.encodings.map(enc => ({ ...enc })) : undefined,
+        stopTracks: true,
+      });
+      if (!commentaryActive() || Number(commentaryView.config()?.camFeedId) !== feedId) {
+        notifyServerProducerClosed(created.id, { context: 'commentary-cam-audio-stale' });
+        created.close();
+        return;
+      }
+      commentaryCamAudio = { producer: created, feedId, sourceTrack, track };
+      created.on('transportclose', () => { if (commentaryCamAudio?.producer === created) commentaryCamAudio = null; });
+    } catch (error) {
+      try { track?.stop(); } catch {}
+      console.warn('Comm cam audio unavailable:', error);
+    } finally {
+      commentaryCamAudioPending = false;
+    }
+  }
+
+  socket.on('commentary-config-updated', (config = {}) => applyCommentaryConfig(config));
+  socket.on('commentary-state', (state = {}) => {
+    commentaryView?.setState(state);
+    // A finished intercom release may have paused the local producer.
+    if (commentaryActive()) ensureCommentaryMicLive('commentary-state').catch(() => {});
   });
 
   const incomingLevelMonitor = window.TalktomeIncomingAudioLevels.createMonitor({
@@ -4912,6 +5228,7 @@ let cachedOperatorTargets = null;
 
   function showSlideToLockHint(targetKey) {
     if (slideHintShown || !targetKey || String(targetKey).startsWith('feed-')) return;
+    if (commentaryLatchBlocked()) return; // latching is off for this commentary position
     slideHintShown = true;
 
     if (slideHintTimeoutId) {
@@ -5280,6 +5597,7 @@ let cachedOperatorTargets = null;
 
   async function pauseTalkProducer(producerToPause) {
     if (!producerToPause || producerToPause.closed) return;
+    if (commentaryActive()) return; // On Air routing is enforced by the server.
     try { producerToPause.pause?.(); } catch {}
     await emitSocketAck('pause-producer', { producerId: producerToPause.id });
   }
@@ -6884,6 +7202,10 @@ let cachedOperatorTargets = null;
       if (isOperatorSession() && session.kind === 'user' && micTrack?.readyState === 'live') {
         await ensureWarmTalkProducer('media-initialized');
       }
+      if (commentaryActive()) {
+        ensureCommentaryMicLive('media-initialized').catch(() => {});
+        feedVideo.startSending();
+      }
     })();
 
     try {
@@ -6899,6 +7221,7 @@ let cachedOperatorTargets = null;
   function closeMediaTransportState() {
     mediaStateGeneration += 1;
     feedVideo.stopSending();
+    closeCommentaryCamAudio();
     feedVideo.resetReceiving();
     stopMediaNetworkStatsReporting();
     try {
@@ -7253,6 +7576,8 @@ let cachedOperatorTargets = null;
             applyPersistedTargetAudioStates(registration.targetAudioStates || []);
             if (registration.userAudioSettings) applyUserAudioSettings(registration.userAudioSettings);
             else persistUserAudioSettingsHandler();
+            applyCommentaryConfig(registration.commentary);
+            resumeCommentaryOnAir();
           }
           applyRegisteredProductionState(session, registration);
           const registeredProduction = (session.productions || []).find((production) => (
@@ -7532,6 +7857,7 @@ let cachedOperatorTargets = null;
       applyPersistedTargetAudioStates(reg.targetAudioStates || []);
       if (reg.userAudioSettings) applyUserAudioSettings(reg.userAudioSettings);
       else persistUserAudioSettingsHandler();
+      applyCommentaryConfig(reg.commentary);
     }
 
     clearStoredGuestSession();
@@ -8105,6 +8431,7 @@ let cachedOperatorTargets = null;
       return;
     }
     console.log("Disconnected from server:", reason);
+    noteCommentaryDisconnect();
     if (!sessionResetInProgress && session.name && reason !== 'io client disconnect') {
       connectionSounds.disconnected();
     }
@@ -8502,7 +8829,55 @@ function getVideoTargetLayers(list, targetEls) {
   return window.TalktomeTargetLayers.packRows(heights, availableHeight, gap, columns);
 }
 
+// Commentary mode: the list gets the natural height of all its rows, capped
+// at about 40% of the app, so the picture keeps the rest. Measured with every
+// layer visible, then fixed, so paging uses a stable budget.
+const COMMENTARY_TARGETS_MAX_SHARE = 0.4;
+function sizeCommentaryTargetList(list, targetEls) {
+  if (typeof document === 'undefined' || !document.body?.classList || !list?.style || !list.dataset) return;
+  if (!document.body.classList.contains('commentary-mode')) {
+    if (list.dataset.commentaryHeight) {
+      list.style.removeProperty('height');
+      delete list.dataset.commentaryHeight;
+    }
+    return;
+  }
+  const app = document.getElementById('intercom-app');
+  const hidden = targetEls.filter(el => el.classList.contains('layer-hidden'));
+  hidden.forEach(el => el.classList.remove('layer-hidden'));
+  let natural = 0;
+  try {
+    list.style.height = 'auto';
+    natural = list.scrollHeight;
+  } finally {
+    hidden.forEach(el => el.classList.add('layer-hidden'));
+  }
+  // When the picture is limited by the width (phone, portrait), give the
+  // targets everything the picture and buttons cannot use.
+  const appHeight = app?.clientHeight || window.innerHeight;
+  const stage = document.getElementById('commentary-stage');
+  const buttons = stage?.querySelector('.commentary-buttons');
+  // On narrow screens the comm cam sits under the picture and needs room too.
+  const side = document.getElementById('commentary-side');
+  const sideVisible = Boolean(side && side.offsetParent);
+  const floatingPicture = Boolean(document.querySelector('.commentary-picture-area.floating'));
+  const tiles = side ? [...side.children].filter(tile => tile.offsetParent).length : 0;
+  let pictureMinimum;
+  if (floatingPicture) {
+    pictureMinimum = tiles ? (stage.clientWidth - (tiles - 1) * 8) / tiles * 9 / 16 : 0;
+  } else {
+    const sideBelow = window.innerWidth <= 640 && sideVisible ? side.offsetHeight + 8 : 0;
+    pictureMinimum = (stage?.clientWidth || 0) * 9 / 16 + sideBelow;
+  }
+  const stageMinimum = stage ? pictureMinimum + (buttons?.offsetHeight || 0) + 24 : appHeight;
+  const cap = Math.max(80, Math.floor(appHeight * COMMENTARY_TARGETS_MAX_SHARE), Math.floor(appHeight - stageMinimum));
+  const height = Math.min(natural, cap);
+  list.style.height = `${height}px`;
+  list.dataset.commentaryHeight = String(height);
+}
+
 function getTargetLayerAssignments(list, targetEls) {
+  sizeCommentaryTargetList(list, targetEls);
   const videoLayers = getVideoTargetLayers(list, targetEls);
   if (videoLayers) return videoLayers;
   const size = getTargetLayerSize(list, targetEls);
@@ -8838,6 +9213,8 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
       kindLabel: 'Action',
     }];
 
+    descriptors.push(...commentaryHotkeyDescriptors());
+
     if (!Array.isArray(cachedOperatorTargets)) {
       return descriptors;
     }
@@ -9018,7 +9395,7 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
 
   async function startVoiceTriggerMonitoring() {
     if (remotePanel) return;
-    if (!voiceTriggerEnabled || !isOperatorSession() || session.kind === 'feed') {
+    if (!voiceTriggerEnabled || !isOperatorSession() || session.kind === 'feed' || commentaryActive()) {
       stopVoiceTriggerMonitoring();
       return;
     }
@@ -9304,6 +9681,7 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
     let defaultIndex = 0;
     descriptors.forEach((descriptor) => {
       if (targetHotkeysByTarget.has(descriptor.identity)) return;
+      if (descriptor.kind === 'commentary') return; // only shortcuts set by the user
       if (descriptor.kind === 'reply' || descriptor.kind === 'main') {
         if (claimedBindingIds.has(DEFAULT_REPLY_HOTKEY_BINDING.id)) {
           const existing = targetHotkeys.get(DEFAULT_REPLY_HOTKEY_BINDING.id);
@@ -10519,6 +10897,7 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
     primeVisibleRemotePlaybackBuses();
     pruneTargetPlaybackBuses(collectVisibleRemoteTargetKeys());
 
+    placeCommentaryReply();
     schedulePttButtonSizing();
     if (!pttSizingListenerBound) {
       window.addEventListener('resize', schedulePttButtonSizing, { passive: true });
@@ -11991,6 +12370,7 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
   }
 
   function activateTalkLock(target, button) {
+    if (commentaryLatchBlocked()) return;
     if (remotePanel) {
       remotePanel.command({ kind: 'talk', action: 'lock', ...remoteTarget(target) });
       return;
@@ -12102,6 +12482,7 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
   }
 
   function toggleTalkLock(target) {
+    if (commentaryLatchBlocked()) return;
     if (!isOperatorSession()) return;
     if (!target) return;
     const talkBtn = findTalkButtonForTarget(target);
@@ -12524,11 +12905,15 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
       });
     }
 
-    if (micTrack && !settingsMenuOpen && !(voiceTriggerEnabled && isOperatorSession())) {
-      micTrack.enabled = false;
-    }
-    if (userProcessingChain?.outputTrack) {
-      userProcessingChain.outputTrack.enabled = false;
+    if (commentaryActive()) {
+      ensureCommentaryMicLive('commentary-intercom-released').catch(() => {});
+    } else {
+      if (micTrack && !settingsMenuOpen && !(voiceTriggerEnabled && isOperatorSession())) {
+        micTrack.enabled = false;
+      }
+      if (userProcessingChain?.outputTrack) {
+        userProcessingChain.outputTrack.enabled = false;
+      }
     }
 
     scheduleMicCleanup();
@@ -12708,6 +13093,12 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
     if (!assignment) return;
     const bindingId = assignment.binding?.id || null;
     if (!bindingId || pressedHotkeyBindings.has(bindingId)) return;
+    if (assignment.kind === 'commentary') {
+      pressedHotkeyBindings.add(bindingId);
+      e.preventDefault();
+      handleCommentaryHotkey(assignment.identity, true, bindingId);
+      return;
+    }
     const talkTarget = resolveHotkeyAssignmentTarget(assignment);
     if (!talkTarget) return;
 
@@ -12726,6 +13117,12 @@ function emitTargetAudioStateSnapshot(reason = 'target-audio-state') {
     const assignment = getHotkeyAssignmentForEvent(e);
     if (!assignment) return;
     const bindingId = assignment.binding?.id || null;
+    if (assignment.kind === 'commentary') {
+      pressedHotkeyBindings.delete(bindingId);
+      e.preventDefault();
+      handleCommentaryHotkey(assignment.identity, false);
+      return;
+    }
     if (!bindingId || !pressedHotkeyBindings.has(bindingId)) return;
     pressedHotkeyBindings.delete(bindingId);
     setHotkeyAssignmentActiveState(assignment, false);

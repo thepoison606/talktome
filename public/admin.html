@@ -820,6 +820,33 @@
         color: #bfdbfe;
       }
 
+      .badge.commentary {
+        background: rgba(220, 38, 38, 0.18);
+        color: #fecaca;
+      }
+
+      .user-bridge-controls + .user-commentary-controls {
+        margin-top: 0.65rem;
+      }
+
+      .commentary-hint {
+        margin: 0.4rem 0 0;
+        color: var(--muted);
+        font-size: 0.85rem;
+      }
+
+      .commentary-options .commentary-hint {
+        grid-column: 1 / -1;
+      }
+
+      .commentary-warning {
+        color: #fbbf24;
+      }
+
+      .commentary-latch-field {
+        align-self: end;
+      }
+
       details {
         border: 1px solid var(--border);
         border-radius: 10px;
@@ -946,6 +973,10 @@
         grid-column: 1 / -1;
         grid-template-columns: minmax(0, 1fr) minmax(8rem, 12rem);
         gap: 0.5rem;
+      }
+
+      .bridge-channel-row.commentary-row--even {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
       }
 
       .bridge-channel-row .field-group:first-child {
@@ -5146,6 +5177,7 @@
     <script src="/bridgeTalkTrigger.js"></script>
     <script src="/targetPicker.js"></script>
     <script src="/adminAutoSave.js"></script>
+    <script src="/adminCommentary.js"></script>
     <script src="/targetEditor.js"></script>
     <script src="admin.js"></script>
   </body>
