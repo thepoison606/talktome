@@ -317,6 +317,7 @@ Admin → Config → Backup and restore can also write automatic JSON configurat
 
 - Operators log in at `/` and can talk to assigned users/conferences.
 - Feeds log in at `/`, publish their assigned feed, and cannot talk back. Browser feeds can optionally publish a webcam; web users open the picture above the feed controls using its camera icon. See [browser video feeds](docs/browser-video-feeds.md).
+- A user can be a commentary position: a large event picture, On Air A/B and Cough buttons, and an optional comm cam. See the [user guide](docs/commentary-user-guide.md), [admin guide](docs/commentary-admin-guide.md) and [technician guide](docs/commentary-technician-guide.md).
 - Guests are enabled in Admin `Config`.
 - All Guests share the targets and conference memberships of the generated `Guest` profile.
 - The Guest profile in Admin `Users` provides a shareable login URL and QR code; Guests still choose their own display name when opening it.
