@@ -28,7 +28,8 @@ Closed video windows, videos on another target layer, and backgrounded pages do 
 ## Scope and constraints
 
 - Video sources: browser webcam or local webcams/NDI/OMT in the native Bridge. Receivers: web client and video-capable iOS/Android apps. Older native apps, audio-only Bridges and headless clients keep their existing audio-only behavior.
-- Only an authenticated Feed may publish its own camera stream. Viewing requires the same effective Feed assignment as audio in the receiver's current production.
+- A Bridge can receive the video of feeds assigned to its user, if it asks for it: `feedVideo: true` when it creates the session, then the normal consumer endpoint. It gets the sender's codec (VP8 or H.264) as plain RTP. The macOS/Windows Bridge does not use this yet.
+- Only an authenticated Feed may publish its own camera stream (a commentary position publishes its comm cam feed). Viewing requires the same effective Feed assignment as audio in the receiver's current production.
 - Browser capture aims for up to 1280×720 at 15 fps and a video bitrate cap of 1.2 Mbit/s. Bridge capture supports up to 1280×720 at 30 fps with a 2.4 Mbit/s target. Actual resolution/rate depends on the camera, browser and available bandwidth. Each open receiver needs additional server outbound bandwidth.
 - The router negotiates VP8 or H.264; it does not transcode. Browser codec compatibility is therefore required. See [mediasoup RTP negotiation](https://mediasoup.org/documentation/v3/mediasoup/rtp-parameters-and-capabilities/).
 - OMT audio and video from the same source retain their presentation clock through RTP/RTCP and share a receive synchronization group. WebRTC may buffer feed audio to match video; intercom talk audio is not intentionally delayed. Separately selected audio/video sources cannot be automatically aligned.

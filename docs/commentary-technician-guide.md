@@ -17,7 +17,7 @@ something fails. The settings themselves are explained in the
 | **Intercom** (director, producer) | both ways | normal Talktome users and conferences, or Bridge users into the matrix |
 | **Return / IFB** | OB van → commentator | Bridge **user**, input channel(s), talk trigger to the commentator |
 | **Picture and event sound** | OB van → commentator | Bridge **feed** (NDI, OMT, webcam input) or a browser feed |
-| **Comm cam** (picture and sound) | commentator → director | a Talktome feed, sent by the commentator's browser |
+| **Comm cam** (picture and sound) | commentator → director, OB van | a Talktome feed, sent by the commentator's browser |
 
 At the commentary position you need a computer with a browser, a headset
 (preferably USB or an audio interface), optionally a camera and a second
@@ -93,9 +93,23 @@ Create a feed for each commentator, assign it to the director and choose it as
 a picture the commentator receives, the comm cam feed is the one they send. Choose which sound goes with it (On Air A, B, both, or the
 permanent microphone). A feed that is a Bridge input cannot be used.
 
-To bring the comm cam back into an OB van, open Talktome in a browser as a user
-who has the feed, and capture that browser window. The Bridge does not output
-feed video.
+**Back into the OB van.** A Bridge that supports feed video can output the comm
+cam:
+
+1. Create a user for the output, for example "Comm cam out", and make it a
+   Bridge endpoint with an output on that Bridge.
+2. Assign the comm cam feed to this user in the matrix, and nothing else: the
+   sound of the feed goes to the same output.
+
+| Bridge | Comm cam |
+|---|---|
+| [mxl-talktome-bridge](https://github.com/LeeO86/mxl-talktome-bridge) with the feed video return (`VIDEO_RETURN_CHANNELS`) | Picture as an MXL video flow, sound in the return audio, both in step |
+| Talktome Bridge (macOS, Windows) | Sound only |
+
+Without such a Bridge, open Talktome in a browser as a user who has the feed and
+capture that window. Browsers send the camera with up to 1280 × 720 and 15
+pictures per second, so movements are less smooth than those of a broadcast
+camera.
 
 ### 5. Tally and Companion
 
@@ -190,4 +204,5 @@ desk.
 | Sound has gaps | Network: use a cable, choose the "Standard" audio profile, check **Admin → Status** for lost packets |
 | Voice sounds hollow or pumps | Audio auto processing is on, or the wrong microphone is chosen |
 | No picture | See the [admin guide](commentary-admin-guide.md#troubleshooting). With several productions, Admin shows a yellow hint if the feed is missing in one |
+| Comm cam is black at the output of the Bridge | Is the feed assigned to the Bridge user, and does the camera run? The status page of the MXL bridge names the reason |
 | Cough stays on | Released from Companion? Send `{"action":"cough","active":false}`, or press and release Cough at the position |
