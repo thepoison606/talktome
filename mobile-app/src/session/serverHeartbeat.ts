@@ -18,6 +18,8 @@ type HeartbeatClock = {
   cancel?: (timer: unknown) => void;
   /** True while the app is not foregrounded. Background ticks must not warn. */
   isPaused?: () => boolean;
+  onReplyRestored?: () => void;
+  onTimerGap?: (gapMs: number) => void;
 };
 
 export function createServerHeartbeat(
@@ -34,6 +36,7 @@ export function createServerHeartbeat(
   let lastReply = 0;
   let lastTick = 0;
   let interrupted = false;
+  let awaitingRecovery = false;
 
   function update(value: boolean) {
     if (interrupted === value) {
@@ -45,6 +48,7 @@ export function createServerHeartbeat(
 
   function stop() {
     generation += 1;
+    awaitingRecovery = false;
     if (timer !== null) {
       cancel(timer);
     }
@@ -64,7 +68,9 @@ export function createServerHeartbeat(
       const tickAt = now();
       // A suspended app may skip every timer. Resume the clock instead of
       // treating that gap as a server outage when the first tick finally runs.
-      if (tickAt - lastTick > HEARTBEAT_INTERVAL_MS * 3) {
+      const gapMs = tickAt - lastTick;
+      if (gapMs > HEARTBEAT_INTERVAL_MS * 3) {
+        if (gapMs >= HEARTBEAT_TIMEOUT_MS) clock.onTimerGap?.(gapMs);
         lastReply = tickAt;
       }
       lastTick = tickAt;
@@ -74,7 +80,9 @@ export function createServerHeartbeat(
         lastReply = tickAt;
         return;
       }
-      update(tickAt - lastReply >= HEARTBEAT_TIMEOUT_MS);
+      const timedOut = tickAt - lastReply >= HEARTBEAT_TIMEOUT_MS;
+      if (timedOut) awaitingRecovery = true;
+      update(timedOut);
       const sentAt = tickAt;
       socket.emitHealth(HEARTBEAT_TIMEOUT_MS, (error, reply) => {
         if (
@@ -88,6 +96,10 @@ export function createServerHeartbeat(
         }
         lastReply = now();
         update(false);
+        if (awaitingRecovery) {
+          awaitingRecovery = false;
+          clock.onReplyRestored?.();
+        }
       });
     };
     timer = schedule(tick, HEARTBEAT_INTERVAL_MS);

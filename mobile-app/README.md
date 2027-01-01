@@ -33,6 +33,13 @@ The app includes:
   percentage/charging state, network type, and WebRTC RTT/audio packet loss. Diagnostics
   are sent to the selected Talktome server while connected; unavailable values stay empty.
   Battery and network reporting require a native rebuild after installing these modules.
+- **Session → Debug → Send connection events** enables troubleshooting for the
+  current session. The server logs `event=mobile-recovery` with the device timestamp
+  (Unix milliseconds), platform, network type, app state, signaling, heartbeat
+  and WebRTC changes. Check the event timestamp when reading delayed logs.
+  The client keeps up to 24 pending events in memory and skips events older
+  than an hour on replay. Delivery is best effort after registration. Switching
+  this off or ending the session clears pending events.
 - Background audio, the native iOS audio route picker and Android foreground service.
   iOS owns the selected output; saved choices from the former app menu are ignored.
 - BLE push-to-talk accessories, including PTT-Z01 and Herda HB980-Plus profiles.

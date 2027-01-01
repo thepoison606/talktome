@@ -51,7 +51,7 @@ import {
 } from './operatorAudio';
 import type { ServerClientDefaults } from '../protocol/clientDefaults';
 import { readNativeClientVersion } from '../protocol/clientVersion';
-import { readNativeDeviceStatus } from '../protocol/deviceStatus';
+import { observeNativeNetwork, readNativeDeviceStatus, type ClientDeviceStatus } from '../protocol/deviceStatus';
 import { createClientStatusReporter } from './clientStatusReporter';
 import {
   loadProfileBundle,
@@ -68,6 +68,7 @@ import {
   type SavedLoginSession,
 } from './remembered';
 import { canAnnounceConnectionRecovery, createConnectionCues, transportReportsLoss } from './connectionCues';
+import { createConnectionDiagnostics } from './connectionDiagnostics';
 import { normalizeWatchTargetKeys } from '../watch/selection';
 import { mainButtonStorageKey } from './mainButton';
 import { normalizeLiveActivityTargetKeys } from './liveActivityTargets';
@@ -87,6 +88,10 @@ import {
   useSessionStore,
   type SessionUiState,
 } from './state';
+
+function diagnosticScope(server: string, identity: OperatorIdentity): string {
+  return JSON.stringify([server, identity.kind, identity.guestId ?? identity.id]);
+}
 
 /**
  * The one operator runtime instance (`session`). Owns shared mutable session
@@ -108,6 +113,11 @@ export class SessionController {
   /** Intentional logout, pause, or profile leave. Suppresses connection tones. */
   private sessionEnding = false;
   private heartbeat: { stop: () => void } | null = null;
+  private connectionDiagnostics: ReturnType<typeof createConnectionDiagnostics> | null = null;
+  private connectionDiagnosticScope: string | null = null;
+  private stopDiagnosticNetwork: (() => void) | null = null;
+  private diagnosticAppState: string = AppState.currentState ?? 'unknown';
+  private diagnosticMediaState = '';
   private readonly connectionCues = createConnectionCues((cue) => {
     if (useSessionStore.getState().operatorAudio.playConnectionSounds) {
       void playConnectionCue(cue);
@@ -685,6 +695,13 @@ export class SessionController {
     if (this.sessionEnding || !state.identity) {
       return;
     }
+    if (this.connectionDiagnostics) {
+      const mediaState = state.sendTransportState + '/' + state.recvTransportState;
+      if (mediaState !== this.diagnosticMediaState) {
+        this.diagnosticMediaState = mediaState;
+        this.connectionDiagnostics.record('media-state-changed');
+      }
+    }
     if (transportReportsLoss(state.sendTransportState, state.recvTransportState)) {
       this.connectionCues.noteDisconnected();
       return;
@@ -724,14 +741,55 @@ export class SessionController {
       return;
     }
     if (interrupted) {
+      this.connectionDiagnostics?.record('heartbeat-interrupted');
       this.connectionCues.noteDisconnected();
       return;
     }
     this.announceConnectionRecovery();
   }
 
-  noteConnectionCueBackground(background: boolean): void {
+  noteConnectionCueBackground(background: boolean, appState = AppState.currentState): void {
     this.connectionCues.setBackground(background);
+    if (this.diagnosticAppState !== appState) {
+      this.diagnosticAppState = appState;
+      this.connectionDiagnostics?.record('app-state-changed');
+    }
+  }
+
+  setConnectionDiagnostics(enabled: boolean): void {
+    if (enabled === Boolean(this.connectionDiagnostics)) return;
+    if (!enabled) {
+      this.stopDiagnosticNetwork?.();
+      this.stopDiagnosticNetwork = null;
+      this.connectionDiagnostics?.close();
+      this.connectionDiagnostics = null;
+      this.connectionDiagnosticScope = null;
+      useSessionStore.setState({ connectionDiagnosticsEnabled: false });
+      return;
+    }
+
+    const { identity, serverAddress, sendTransportState, recvTransportState } = useSessionStore.getState();
+    if (this.sessionEnding || !identity || !this.signaling) return;
+    this.connectionDiagnosticScope = diagnosticScope(parseServerAddress(serverAddress).baseUrl, identity);
+    this.diagnosticMediaState = sendTransportState + '/' + recvTransportState;
+    this.diagnosticAppState = AppState.currentState ?? 'unknown';
+    const diagnostics = createConnectionDiagnostics({
+      context: () => {
+        const state = useSessionStore.getState();
+        return {
+          appState: this.diagnosticAppState,
+          send: state.sendTransportState,
+          receive: state.recvTransportState,
+        };
+      },
+      send: entry => !useSessionStore.getState().serverHeartbeatInterrupted
+        && this.signaling?.reportConnectionDiagnostic(entry) === true,
+    });
+    this.connectionDiagnostics = diagnostics;
+    useSessionStore.setState({ connectionDiagnosticsEnabled: true });
+    diagnostics.record('diagnostics-enabled');
+    this.stopDiagnosticNetwork = observeNativeNetwork(diagnostics.networkChanged);
+    void this.clientStatusReporter?.report();
   }
 
   private stopServerHeartbeat(): void {
@@ -756,7 +814,11 @@ export class SessionController {
         emitHealth: (timeoutMs, onReply) => signaling.emitConnectionHealth(timeoutMs, onReply),
       },
       (interrupted) => this.onServerHeartbeat(interrupted),
-      { isPaused: () => AppState.currentState !== 'active' },
+      {
+        isPaused: () => AppState.currentState !== 'active',
+        onReplyRestored: () => this.connectionDiagnostics?.record('heartbeat-restored'),
+        onTimerGap: gapMs => this.connectionDiagnostics?.record('heartbeat-timer-gap', undefined, gapMs),
+      },
     );
     this.heartbeat = heartbeat;
     heartbeat.start();
@@ -766,6 +828,7 @@ export class SessionController {
     this.clientStatusReporter?.stop();
     this.clientStatusReporter = null;
     this.sessionEnding = true;
+    this.setConnectionDiagnostics(false);
     this.remotePanel.reset();
     this.stopServerHeartbeat();
     this.connectionCues.reset();
@@ -817,6 +880,7 @@ export class SessionController {
     status?: SessionUiState['status'];
     statusMessage: string;
   }): void {
+    this.setConnectionDiagnostics(false);
     this.takeoverLogin = null;
     const next = useSessionStore.getState();
     useSessionStore.setState({
@@ -1015,6 +1079,14 @@ export class SessionController {
       },
       onStateChange: (state) => {
         if (this.signaling !== signaling) return;
+        // A disconnect also emits a synthetic failed state for the status label.
+        if (this.connectionDiagnostics && !this.sessionEnding) {
+          if (state.status === 'disconnected' && state.reason) {
+            this.connectionDiagnostics.record('socket-disconnected', state.reason);
+          } else if (state.status === 'connecting' || state.status === 'connected') {
+            this.connectionDiagnostics.record(`socket-${state.status}`);
+          }
+        }
         if (state.status === 'connected') {
           useSessionStore.setState({
             signalingStatus: 'connected',
@@ -1053,6 +1125,7 @@ export class SessionController {
       },
       onSessionKicked: (info) => {
         if (this.signaling !== signaling || this.sessionEnding) return;
+        this.connectionDiagnostics?.record('session-replaced', info.reason);
         if (info.reason === 'duplicate-login') void this.handleSessionTakenOver();
         else void this.logout('The session was disconnected by the server.');
       },
@@ -1139,6 +1212,8 @@ export class SessionController {
       return;
     }
     this.reconnecting = true;
+    const diagnostics = this.connectionDiagnostics;
+    diagnostics?.record('recovery-started');
     useSessionStore.setState({ statusMessage: 'Reconnecting…' });
     try {
       const identity = useSessionStore.getState().identity;
@@ -1155,6 +1230,7 @@ export class SessionController {
         const sameStaleSocket =
           Boolean(this.lastSocketId) && register.existing?.socketId === this.lastSocketId;
         if (!sameStaleSocket) {
+          diagnostics?.record('recovery-registration-failed', 'duplicate-login');
           await this.handleSessionTakenOver();
           return;
         }
@@ -1165,14 +1241,17 @@ export class SessionController {
         );
       }
       if (!isRegisterOk(register) && identity.kind === 'user' && this.pendingPassword) {
+        diagnostics?.record('recovery-registration-failed');
         await this.reauthenticateUser();
         this.reconnectFailures = 0;
         return;
       }
       if (!isRegisterOk(register)) {
+        diagnostics?.record('recovery-registration-failed');
         await this.logout('Could not re-register after reconnect.');
         return;
       }
+      this.connectionDiagnostics?.flush();
       useSessionStore.setState({ allowTargetRearrange: register.allowTargetRearrange !== false, allowTargetAddRemove: register.allowTargetAddRemove === true });
       if (parsePanelSettings(register.panelSettings)) {
         const productions = Array.isArray(register.productions) ? parseProductions(register.productions) : useSessionStore.getState().productions;
@@ -1187,10 +1266,12 @@ export class SessionController {
       await this.remotePanel.restoreRegistration(register);
       await this.announceActiveProduction(useSessionStore.getState().productionId);
       await this.mediaCoordinator.rebuildMediaAfterReconnect();
+      diagnostics?.record('recovery-completed');
       this.reconnectFailures = 0;
       this.announceConnectionRecovery();
       this.refreshTargetAppearanceAfterReconnect(signaling);
     } catch (error) {
+      diagnostics?.record('recovery-failed');
       if (useSessionStore.getState().identity?.kind === 'user' && this.pendingPassword) {
         try {
           await this.reauthenticateUser();
@@ -1352,6 +1433,9 @@ export class SessionController {
     this.clientStatusReporter = null;
     const parsed = parseServerAddress(useSessionStore.getState().serverAddress);
     this.signaling?.disconnect();
+    if (this.connectionDiagnostics && this.connectionDiagnosticScope !== diagnosticScope(parsed.baseUrl, identity)) {
+      this.setConnectionDiagnostics(false);
+    }
     const signaling = new SignalingClient(parsed.baseUrl, () => this.cookies, Platform.OS, readNativeClientVersion());
     this.signaling = signaling;
     this.bindSignaling(signaling);
@@ -1394,6 +1478,7 @@ export class SessionController {
       }
       throw new Error(message);
     }
+    this.connectionDiagnostics?.record('session-registered');
 
     useSessionStore.setState({ allowTargetRearrange: register.allowTargetRearrange !== false, allowTargetAddRemove: register.allowTargetAddRemove === true });
     const panelSettings = parsePanelSettings(register.panelSettings);
@@ -1424,7 +1509,9 @@ export class SessionController {
         return { deviceStatus, stats: media === this.media ? stats : null };
       },
       publish: (value) => {
-        const report = value as { deviceStatus: unknown; stats: unknown };
+        const report = value as { deviceStatus: ClientDeviceStatus; stats: unknown };
+        this.connectionDiagnostics?.networkChanged(report.deviceStatus.networkType);
+        if (report.deviceStatus.networkType !== 'none') this.connectionDiagnostics?.flush();
         signaling.reportDeviceStatus(report.deviceStatus);
         if (report.stats) signaling.reportMediaNetworkStats(report.stats);
       },

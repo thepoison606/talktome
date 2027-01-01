@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { nativeNetworkType, readNativeDeviceStatus } from './deviceStatus';
+import { nativeNetworkType, observeNativeNetwork, readNativeDeviceStatus } from './deviceStatus';
 const mocks = vi.hoisted(() => ({ requireNativeModule: vi.fn(), readAudioRouteSnapshot: vi.fn() }));
 vi.mock('expo-modules-core', () => ({ requireNativeModule: mocks.requireNativeModule }));
 vi.mock('../audio/routes', () => ({ readAudioRouteSnapshot: mocks.readAudioRouteSnapshot }));
@@ -8,6 +8,19 @@ beforeEach(() => {
   mocks.readAudioRouteSnapshot.mockReturnValue({ routes: [], outputLabel: 'Unknown' });
 });
 describe('native device diagnostics', () => {
+  it('observes network type without exposing raw device data and removes the listener', () => {
+    const remove = vi.fn();
+    const addListener = vi.fn().mockReturnValue({ remove });
+    mocks.requireNativeModule.mockReturnValue({ addListener });
+    const publish = vi.fn();
+    const stop = observeNativeNetwork(publish);
+    expect(addListener).toHaveBeenCalledWith('onNetworkStateChanged', expect.any(Function));
+    addListener.mock.calls[0]?.[1]({ type: 'CELLULAR', isConnected: true, ssid: 'private' });
+    expect(publish).toHaveBeenCalledWith('cellular');
+    stop();
+    expect(remove).toHaveBeenCalledOnce();
+  });
+
   it('reads actual Bluetooth output, battery percentage and charging state', async () => {
     mocks.requireNativeModule.mockImplementation(name => name === 'ExpoBattery'
       ? { getBatteryLevelAsync: async () => 0.15, getBatteryStateAsync: async () => 2 }

@@ -12,6 +12,7 @@ import { parseActiveProducer, parseActiveProducers } from '../protocol/producers
 import { parseProductionId, parseProductions, type Production } from '../protocol/productions';
 import { parseCameraTally, type CameraTallyState } from '../protocol/tally';
 import type { NativeClientVersion } from '../protocol/clientVersion';
+import type { MobileDiagnostic } from '../session/connectionDiagnostics';
 import { normalizeTalkTargets } from '../protocol/talkTargets';
 import type {
   ActiveProducer,
@@ -52,7 +53,7 @@ export type SignalingHandlers = {
 };
 
 export type SignalingConnectionState =
-  | { status: 'disconnected' }
+  | { status: 'disconnected'; reason?: string }
   | { status: 'connecting' }
   | { status: 'connected'; socketId?: string }
   | { status: 'failed'; message: string };
@@ -117,6 +118,7 @@ export function registerUserPayload(
 
 export class SignalingClient {
   private socket: Socket | null = null;
+  private registeredSocketId?: string;
   private hasEverConnected = false;
   private awaitingInitialConnect = false;
   private cancelConnect: (() => void) | null = null;
@@ -131,6 +133,17 @@ export class SignalingClient {
 
   reportMediaNetworkStats(stats: unknown): void {
     if (this.socket?.connected) this.socket.emit('media-network-stats', stats);
+  }
+
+  reportConnectionDiagnostic(entry: MobileDiagnostic): boolean {
+    const socket = this.socket;
+    if (!socket?.connected || !this.registeredSocketId || socket.id !== this.registeredSocketId) return false;
+    socket.emit('media-transport-event', {
+      event: 'mobile-recovery',
+      state: entry.state,
+      detail: JSON.stringify({ ...entry, platform: this.platform }),
+    });
+    return true;
   }
 
   constructor(
@@ -232,6 +245,7 @@ export class SignalingClient {
   private closeSocket(): void {
     const socket = this.socket;
     this.socket = null;
+    this.registeredSocketId = undefined;
     socket?.removeAllListeners();
     socket?.disconnect();
   }
@@ -241,10 +255,14 @@ export class SignalingClient {
     force = false,
     productionId?: number | null,
   ): Promise<RegisterUserResponse> {
-    return this.emitAck<RegisterUserResponse>(
+    const socketId = this.socketId;
+    this.registeredSocketId = undefined;
+    const result = await this.emitAck<RegisterUserResponse>(
       SocketEvent.registerUser,
       { ...registerUserPayload(identity, force, productionId, this.platform, this.version), feedVideo: true },
     );
+    if (socketId && isRegisterOk(result) && this.socketId === socketId) this.registeredSocketId = socketId;
+    return result;
   }
 
   async setActiveProduction(productionId: number | null): Promise<number | null> {
@@ -427,7 +445,8 @@ export class SignalingClient {
 
     socket.on('disconnect', (reason) => {
       if (this.socket !== socket) return;
-      this.handlers.onStateChange?.({ status: 'disconnected' });
+      this.registeredSocketId = undefined;
+      this.handlers.onStateChange?.({ status: 'disconnected', reason });
       if (reason && reason !== 'io client disconnect') {
         this.handlers.onStateChange?.({ status: 'failed', message: String(reason) });
       }
