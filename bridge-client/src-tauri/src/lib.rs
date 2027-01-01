@@ -1,4 +1,5 @@
 mod audio;
+mod av_sync;
 mod input_noise;
 mod bridge_media;
 mod credentials;
@@ -12,6 +13,8 @@ mod port_audio_level;
 mod probe;
 mod tls_trust;
 mod video_media;
+mod video_picture;
+mod video_rtp;
 mod virtual_input;
 mod webcam;
 
