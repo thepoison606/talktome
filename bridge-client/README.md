@@ -15,11 +15,13 @@ The current bridge path includes:
 - Native CPAL input/output on the exact configured channel pairs.
 - Optional NDI® Audio receive/send through separately installed NDI Tools or NDI Runtime.
 - Bundled Open Media Transport (OMT) Audio receive/send.
+- Optional feed picture output: the video of a received feed as NDI (or OMT)
+  video, in the same source as its sound.
 - Opus/RTP transport to and from mediasoup through the server's plain RTP API.
 - Companion press, release and lock commands for managed bridge users.
 - Bundled FFmpeg sidecar support for Opus encoding/decoding.
 
-FFmpeg is used only for Opus encoding/decoding; audio device and channel access
+FFmpeg is used for Opus encoding/decoding and for webcams; audio device and channel access
 remain native through CPAL. Packaged builds use a platform-specific FFmpeg
 sidecar. Development builds can also use `ffmpeg` from `PATH` or an explicit
 binary path via `TALKTOME_FFMPEG`.
@@ -73,6 +75,11 @@ network source named like `COMPUTER (Talktome Bridge N)`. The similarly named
 macOS devices `System audio · NDI Audio` are NDI's virtual CoreAudio drivers,
 not Talktome's native NDI network integration.
 
+To show the comm cam in OBS, set up the [feed picture output](#feed-picture-output-ndi-and-omt-video)
+and add one `NDI Source` for `COMPUTER (Talktome Bridge N)`: it brings picture and
+sound. Without a camera the source is black. Leave the source's sync setting on
+its default, so that OBS keeps both in step.
+
 For OBS to Talktome, enable an NDI program output in OBS (usually under
 `Tools > NDI Output Settings`) or add a `Dedicated NDI Output` filter to the
 desired OBS source. Refresh the Bridge, then select the resulting
@@ -118,9 +125,68 @@ and full target group; older single-target configurations remain supported.
 
 ## NDI / OMT video feeds
 
-Starting with v1.6.0, managed Feed ports also offer **Video source (optional)**. Choose a discovered webcam, NDI or OMT source here or in **Admin → Feeds**. The picture is sent to assigned browser users and video-capable iOS/Android apps; audio routing stays independent. Select **Off** to remove video without stopping audio. NDI/OMT video outputs are not included.
+Starting with v1.6.0, managed Feed ports also offer **Video source (optional)**. Choose a discovered webcam, NDI or OMT source here or in **Admin → Feeds**. The picture is sent to assigned browser users and video-capable iOS/Android apps; audio routing stays independent. Select **Off** to remove video without stopping audio. For the other direction, see [Feed picture output](#feed-picture-output-ndi-and-omt-video).
 
 The software encoder targets up to 720p / 30 fps / 2.4 Mbit/s per Feed, preserving source cadence (50 fps → 25 fps, 60 fps → 30 fps). Multiple feeds add CPU and bandwidth load. OpenH264 and its Rust bindings use BSD-2-Clause licenses; notices are bundled under `licenses/`. See [video setup and validation](../docs/browser-video-feeds.md#send-an-ndi-or-omt-feed-through-the-bridge).
+
+## Feed picture output (NDI and OMT video)
+
+A user port can also output the **picture** of a feed that it receives, for
+example the "comm cam" of a remote commentator who uses a browser. Picture and
+sound then arrive in OBS, a mixer or an OB van as one NDI source.
+
+1. Create a user for the output and make it a Bridge endpoint. Choose an
+   `NDI network output · Talktome Bridge N` device as its output.
+2. Assign the feed to this user, and nothing else: everything that the user
+   receives goes to this output.
+3. In the Bridge window, set **Feed picture output** of the port to
+   **Same source as the sound**.
+
+| Feed picture output | Meaning |
+|---|---|
+| **Off** (default) | No picture. The Bridge does not ask the server for video |
+| **Same source as the sound** | The NDI or OMT source that is the output device of the port carries the picture, too |
+| **NDI · Talktome Bridge 1–8** | The picture goes to this source. Use it when the sound goes to another device, for example Dante |
+| **OMT · Talktome Bridge 1–8** | The same for OMT |
+
+The setting belongs to this computer and this server address. It is not stored
+on the server. It is off at first, because a picture needs more network and
+processor load, and because a source that carried only sound would suddenly show
+a picture. Switching it on for the first time renews the connection of the port:
+its sound stops for a moment.
+
+The line below the port shows the state:
+
+| Text | Meaning |
+|---|---|
+| waiting for a feed with video | The output runs and is black. No assigned feed sends a picture |
+| running · VP8 1280×720 · 15 fps … | What the sender sends now |
+| the camera sends no picture | The feed is there, but no picture came for 1.5 seconds. The output is black |
+| not possible | The reason follows: for example, the server is too old, the NDI Runtime is missing, or another port uses this output for its picture |
+
+What comes out:
+
+- Always 1280×720, 30 frames per second, progressive, BT.709, whatever the
+  browser sends. Browsers change the size while they run; the output does not.
+  The picture is never stretched: other shapes get black bars.
+- Black, not a frozen picture, when the picture stops.
+- Sound and picture of the feed in step: the sound of the feed waits for its
+  picture, on a good network less than 50 ms. Intercom talk never waits, and without a picture
+  the sound does not wait either. If the sound goes to another device than the
+  picture, the delay of that device comes on top.
+- One picture for each output. If several feeds with video are assigned, the
+  first one is shown until it ends.
+- If packets are lost, the picture stands still for a moment until the sender
+  sends a new whole picture. A damaged picture is never shown.
+
+The server must support feed video for Bridges. An older one does not know the
+request; the sound works as before, and the port says why there is no picture.
+The feed needs **Allow Feed-Video** in the server Admin.
+
+The Bridge decodes VP8 and H.264 itself, in software. NDI gets uncompressed
+UYVY frames through the same sender as the sound; the NDI Runtime compresses
+them. VP8 is decoded by the crate `vp8-decoder`, H.264 by OpenH264; their
+licences are in `licenses/`.
 
 ## OMT Audio
 
@@ -178,7 +244,12 @@ npm run build:ffmpeg:windows # requires an MSYS2 MinGW shell
 npm run build:release
 cd src-tauri
 cargo check
+cargo test --lib
 ```
+
+The tests of the NDI output do not need the NDI Runtime. On macOS and Linux they
+build `test-fixtures/fake_ndi.c`, a stand-in that the Bridge loads like the real
+library and that checks every call.
 
 ## macOS Test Builds
 

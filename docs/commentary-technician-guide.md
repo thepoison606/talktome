@@ -104,7 +104,16 @@ cam:
 | Bridge | Comm cam |
 |---|---|
 | [mxl-talktome-bridge](https://github.com/LeeO86/mxl-talktome-bridge) with the feed video return (`VIDEO_RETURN_CHANNELS`) | Picture as an MXL video flow, sound in the return audio, both in step |
-| Talktome Bridge (macOS, Windows) | Sound only |
+| Talktome Bridge (macOS, Windows) with **Feed picture output** | Picture and sound in one NDI source, both in step (see below) |
+| Older Talktome Bridge (macOS, Windows) | Sound only |
+
+**With Talktome Bridge on a Mac or PC:** install the NDI Tools. Choose
+`NDI network output · Talktome Bridge 1` as the output device of the user, and set
+**Feed picture output** of this port in the Bridge window to **Same source as the
+sound**. In OBS, NDI Studio Monitor or the mixer, take the source
+`COMPUTER (Talktome Bridge 1)`. It has 1280 × 720 and 30 frames per second, and it
+is black as long as no camera runs. If the sound has to go to Dante, choose the
+Dante device as the output device and an NDI output for the picture.
 
 Without such a Bridge, open Talktome in a browser as a user who has the feed and
 capture that window. Browsers send the camera with up to 1280 × 720 and 15
@@ -204,5 +213,5 @@ desk.
 | Sound has gaps | Network: use a cable, choose the "Standard" audio profile, check **Admin → Status** for lost packets |
 | Voice sounds hollow or pumps | Audio auto processing is on, or the wrong microphone is chosen |
 | No picture | See the [admin guide](commentary-admin-guide.md#troubleshooting). With several productions, Admin shows a yellow hint if the feed is missing in one |
-| Comm cam is black at the output of the Bridge | Is the feed assigned to the Bridge user, and does the camera run? The status page of the MXL bridge names the reason |
+| Comm cam is black at the output of the Bridge | Is the feed assigned to the Bridge user, and does the camera run? The port in the window of Talktome Bridge, or the status page of the MXL bridge, names the reason |
 | Cough stays on | Released from Companion? Send `{"action":"cough","active":false}`, or press and release Cough at the position |

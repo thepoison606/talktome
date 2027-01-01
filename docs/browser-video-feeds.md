@@ -28,7 +28,7 @@ Closed video windows, videos on another target layer, and backgrounded pages do 
 ## Scope and constraints
 
 - Video sources: browser webcam or local webcams/NDI/OMT in the native Bridge. Receivers: web client and video-capable iOS/Android apps. Older native apps, audio-only Bridges and headless clients keep their existing audio-only behavior.
-- A Bridge can receive the video of feeds assigned to its user, if it asks for it: `feedVideo: true` when it creates the session, then the normal consumer endpoint. It gets the sender's codec (VP8 or H.264) as plain RTP. The macOS/Windows Bridge does not use this yet.
+- A Bridge can receive the video of feeds assigned to its user, if it asks for it: `feedVideo: true` when it creates the session, then the normal consumer endpoint. It gets the sender's codec (VP8 or H.264) as plain RTP. The macOS/Windows Bridge uses this for its [feed picture output](#output-a-feed-picture-over-ndi-through-the-bridge).
 - Only an authenticated Feed may publish its own camera stream (a commentary position publishes its comm cam feed). Viewing requires the same effective Feed assignment as audio in the receiver's current production.
 - Browser capture aims for up to 1280×720 at 15 fps and a video bitrate cap of 1.2 Mbit/s. Bridge capture supports up to 1280×720 at 30 fps with a 2.4 Mbit/s target. Actual resolution/rate depends on the camera, browser and available bandwidth. Each open receiver needs additional server outbound bandwidth.
 - The router negotiates VP8 or H.264; it does not transcode. Browser codec compatibility is therefore required. See [mediasoup RTP negotiation](https://mediasoup.org/documentation/v3/mediasoup/rtp-parameters-and-capabilities/).
@@ -47,7 +47,7 @@ Use Bridge and server v1.6.0 or newer; older Bridge versions only publish audio.
 
 Video and audio can come from the same network source or from separate sources (for example an NDI picture and a sound card). The new video path is independent of audio: video failures and video-source changes restart only video. A missing source is retried automatically. Feed video is visible only to assigned, video-capable receivers; older native apps and audio-only Bridges remain audio-only receivers.
 
-The Bridge uses the installed NDI Runtime and bundled OMT/VMX runtime. No NDI SDK/runtime is redistributed. It decodes network video to BGRA, scales it to at most 1280×720 at 30 fps, and encodes H.264 Baseline in software at a target of 2.4 Mbit/s using two encoder threads. Frame pacing follows the source cadence: 25/30 fps sources retain their rate; 50/60 fps sources use 25/30 fps (including fractional rates such as 29.97). Arrival jitter does not repeatedly reset the frame deadline. A single queued frame bounds encoder backlog; under CPU pressure frames are dropped instead of building latency. Each source requires an additional network receiver and encoder, so CPU, source bandwidth and memory increase per enabled Feed. This is a preview implementation, not an NDI/OMT passthrough or video output. Progressive sources with square pixels are recommended. Frame-accurate audio/video synchronization is not guaranteed.
+The Bridge uses the installed NDI Runtime and bundled OMT/VMX runtime. No NDI SDK/runtime is redistributed. It decodes network video to BGRA, scales it to at most 1280×720 at 30 fps, and encodes H.264 Baseline in software at a target of 2.4 Mbit/s using two encoder threads. Frame pacing follows the source cadence: 25/30 fps sources retain their rate; 50/60 fps sources use 25/30 fps (including fractional rates such as 29.97). Arrival jitter does not repeatedly reset the frame deadline. A single queued frame bounds encoder backlog; under CPU pressure frames are dropped instead of building latency. Each source requires an additional network receiver and encoder, so CPU, source bandwidth and memory increase per enabled Feed. This is a preview implementation, not an NDI/OMT passthrough. Progressive sources with square pixels are recommended. Frame-accurate audio/video synchronization is not guaranteed.
 
 The H.264 sender uses separate RTP/RTCP from audio, periodic keyframes and sender reports. Its license notices are included in the Bridge's `licenses` resources. Existing audio-only FFmpeg builds do not need video codecs added.
 
@@ -90,6 +90,24 @@ For OMT input, both encoders use the original 100 ns presentation timestamps fro
 Bridge frame-rate check (2026-11-05): the 15 fps/67 ms gate was replaced with source-aware pacing up to 30 fps, tested with jittered 25/30/50/60 and fractional-rate sources. All 31 native unit tests pass. Separate-process 720p moving-pattern tests measured 29.9 decoded fps through NDI and 27.4 through OMT, including H.264 encoding, RTP and decoding on the local Mac. These are local synthetic-source results, not a remote-network or multi-feed capacity guarantee. The live OBS source was not discoverable during this check.
 
 OMT synchronization checks (2026-11-05): a real FFmpeg/libopus encode plus local UDP relay preserves the original source clock to within 2 ms in its sender report, even with 240 ms of input delay. Tests also cover delayed video frames sharing the audio clock, source separation, PCM queue gaps, RTP wraparound, matching feed CNAMEs/receive stream IDs, and background video pause without closing audio. The full server/browser suite passes (354 tests). Separate-process 720p NDI and OMT capture/encode/RTP/decode tests still pass. Real-device lip sync remains a required listening/viewing check; test results do not promise frame-accurate sync across arbitrary sources or output hardware.
+
+## Output a feed picture over NDI through the Bridge
+
+The macOS/Windows Bridge can also go the other way: it takes the picture of a feed
+that is assigned to a Bridge **user** and sends it as NDI (or OMT) video, in the
+same source as the sound. The main use is the comm cam of a remote commentator. It
+is set for each port in the Bridge window (**Feed picture output**) and is off by
+default. See the [Bridge README](../bridge-client/README.md#feed-picture-output-ndi-and-omt-video).
+
+- The Bridge asks for the video of assigned feeds only when this is on. Each such
+  Bridge user adds the bitrate of the feed to the outbound traffic of the server.
+- The output always has 1280×720 at 30 frames per second. Browsers send up to 15
+  pictures per second, so each one is shown twice.
+- Lost packets are asked for again (NACK, RTX), then a key frame (PLI, at most twice
+  per second).
+- The RTP times of sound and picture are compared by their arrival, because the
+  server sends its own RTCP times and not those of the browser. In tests with
+  Chromium on a local network the sound was between 1 ms before and 45 ms after the picture.
 
 ### Local Bridge webcams
 
