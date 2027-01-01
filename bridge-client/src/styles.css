@@ -885,7 +885,8 @@ ul {
 
 .managed-video-source { grid-column: 1 / -1; display: grid; gap: 0.25rem; }
 
-.managed-port-card [data-video-status][hidden] { display: none; }
+.managed-port-card [data-video-status][hidden],
+.managed-port-card [data-feed-video-status][hidden] { display: none; }
 
 .local-tls-choice[hidden] { display: none; }
 

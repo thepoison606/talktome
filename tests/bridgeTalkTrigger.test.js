@@ -91,6 +91,7 @@ test('Bridge startup, server reconnect and actual input teardown/restart restore
   const { context, session, calls, targets } = runtime();
   load(context, 'function createManagedSession(', 'async function reconcileManagedBridgeConfig(');
   load(context, 'async function stopManagedInputPath(', 'async function auditManagedSessionDevices(');
+  load(context, 'function feedVideoStorageKey(', 'async function startManagedConsumer(');
   let registrations = 0;
   let producers = 0;
   context.bridgeApi = async (method, url, body) => {

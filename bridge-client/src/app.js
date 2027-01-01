@@ -83,6 +83,8 @@ const MANAGED_LEVEL_TRIGGER_DEFAULT_THRESHOLD_DB = -45;
 const MANAGED_LEVEL_TRIGGER_MIN_THRESHOLD_DB = -120;
 const MANAGED_LEVEL_TRIGGER_MAX_THRESHOLD_DB = -10;
 const MANAGED_DEFAULT_TARGET_VOLUME = 0.9;
+const FEED_VIDEO_RETRY_MS = 5_000;
+const FEED_VIDEO_AUDIT_MS = 1_000;
 const AUDIO_INVENTORY_TIMEOUT_MS = 10_000;
 const AUDIO_STATUS_TIMEOUT_MS = 5_000;
 const MIN_WINDOW_HEIGHT = 260;
@@ -111,6 +113,8 @@ let managedEventTimer = null;
 let managedInventoryTimer = null;
 let managedRetryTimer = null;
 let managedLevelTriggerTimer = null;
+let feedVideoAuditTimer = null;
+let feedVideoAuditRunning = false;
 let managedRetryRunning = false;
 let managedLevelTriggerRunning = false;
 let managedLevelTriggerStartedAt = 0;
@@ -1809,6 +1813,15 @@ function renderManagedBridgePorts() {
       feedback.textContent = message;
       requestBridgeWindowResize();
     }
+    const pictureStatus = card?.querySelector('[data-feed-video-status]');
+    if (pictureStatus) {
+      const text = formatFeedVideoStatus(port, managedSessions.get(key));
+      if (pictureStatus.textContent !== text) {
+        pictureStatus.textContent = text;
+        pictureStatus.hidden = !text;
+        requestBridgeWindowResize();
+      }
+    }
     const status = card?.querySelector('[data-video-status]');
     if (!status) continue;
     status.textContent = managedFeedVideoStatus(port, managedSessions.get(bridgePortKey(port)));
@@ -1870,12 +1883,14 @@ function renderManagedBridgePorts() {
         ${renderManagedAssignmentControls(port, "input", draft.input)}
         ${hasOutput ? renderManagedAssignmentControls(port, "output", draft.output) : ""}
         ${renderManagedVideoControls(port, draft)}
+        ${renderFeedVideoControl(port)}
       </div>
       ${renderManagedTriggerControls(port, draft)}
       ${hasOutput || port.kind === "user" ? `<div class="managed-port-status-row">
         ${hasOutput ? `<small>${escapeHtml(formatManagedReturnPathStatus(session))}</small>` : "<span></span>"}
         ${port.kind === "user" ? `<small class="managed-port-input-level" data-managed-input-level${draft.trigger?.mode === "audio-level" ? "" : " hidden"}>Input level: waiting…</small>` : ""}
       </div>` : ""}
+      ${hasOutput ? `<small data-feed-video-status${getFeedVideoSetting(port) ? "" : " hidden"}>${escapeHtml(formatFeedVideoStatus(port, session))}</small>` : ""}
       ${port.kind === "feed" ? `<small data-video-status${port.videoSource ? "" : " hidden"}>${escapeHtml(managedFeedVideoStatus(port, session))}</small>` : ""}
       ${sessionError ? `<div class="managed-port-error">${escapeHtml(sessionError)}</div>` : ""}
       <div class="managed-port-error" data-managed-port-save-error role="status" aria-atomic="true">${editState.error ? `Not saved: ${escapeHtml(editState.error)}` : ""}</div>
@@ -1916,7 +1931,301 @@ function codecParametersToFmtp(parameters = {}) {
     .join(";");
 }
 
+// Feed video output: the picture of a feed that is assigned to a user port (the
+// "comm cam") goes out over NDI or OMT. The setting belongs to this computer, so
+// it is kept here and not on the server. Off is the default: then the Bridge does
+// not ask the server for video at all.
+function feedVideoStorageKey() {
+  return `talktome:bridge-feed-video-outputs:${credentialServer()}`;
+}
+
+function readFeedVideoSettings() {
+  try {
+    const settings = JSON.parse(localStorage.getItem(feedVideoStorageKey()) || "{}");
+    return settings && typeof settings === "object" ? settings : {};
+  } catch {
+    return {};
+  }
+}
+
+// "" (off), "same" (the NDI or OMT source that carries the sound) or a slot.
+function getFeedVideoSetting(port) {
+  if (!bridgePortHasOutput(port)) return "";
+  const value = String(readFeedVideoSettings()[bridgePortKey(port)] || "");
+  return /^(same|(ndi|omt):send:[1-8])$/.test(value) ? value : "";
+}
+
+function saveFeedVideoSetting(port, value) {
+  const settings = readFeedVideoSettings();
+  if (value) settings[bridgePortKey(port)] = value;
+  else delete settings[bridgePortKey(port)];
+  localStorage.setItem(feedVideoStorageKey(), JSON.stringify(settings));
+}
+
+function feedVideoSlotName(deviceId) {
+  const [protocol, , slot] = String(deviceId).split(":");
+  return `${protocol.toUpperCase()} · Talktome Bridge ${slot}`;
+}
+
+function getFeedVideoDevice(port) {
+  const setting = getFeedVideoSetting(port);
+  if (setting !== "same") return { deviceId: setting, reason: "" };
+  return bridgePortHasPersistentNetworkOutput(port)
+    ? { deviceId: port.output.deviceId, reason: "" }
+    : { deviceId: "", reason: "The sound of this port does not go to NDI or OMT. Choose an output for the picture." };
+}
+
+function renderFeedVideoControl(port) {
+  if (!bridgePortHasOutput(port)) return "";
+  const setting = getFeedVideoSetting(port);
+  const same = bridgePortHasPersistentNetworkOutput(port) ? ` (${feedVideoSlotName(port.output.deviceId)})` : "";
+  const options = [["", "Off"], ["same", `Same source as the sound${same}`]];
+  for (const protocol of ["ndi", "omt"]) {
+    for (let slot = 1; slot <= 8; slot += 1) {
+      const deviceId = `${protocol}:send:${slot}`;
+      options.push([deviceId, feedVideoSlotName(deviceId)]);
+    }
+  }
+  return `<label class="field-group managed-video-source" title="Sends the picture of a feed that is assigned to this user as NDI or OMT video.">Feed picture output
+    <select data-feed-video-output>${options.map(([value, name]) => `<option value="${escapeHtml(value)}"${value === setting ? " selected" : ""}>${escapeHtml(name)}</option>`).join("")}</select></label>`;
+}
+
+function feedVideoState(session) {
+  session.feedVideo ||= {
+    requested: false,
+    supported: false,
+    ended: false,
+    producers: new Map(),
+    deviceId: "",
+    consumer: null,
+    error: "",
+    retryAt: 0,
+    status: null,
+    queue: Promise.resolve()
+  };
+  return session.feedVideo;
+}
+
+function isVideoProducer(payload) {
+  return payload?.kind === "video" || payload?.appData?.mediaKind === "video";
+}
+
+function formatFeedVideoStatus(port, session) {
+  if (!getFeedVideoSetting(port)) return "";
+  const { deviceId, reason } = getFeedVideoDevice(port);
+  if (reason) return `Picture: not possible. ${reason}`;
+  if (!session?.ready) return "Picture: waiting for the connection to the server";
+  const state = feedVideoState(session);
+  if (state.requested && !state.supported) {
+    return "Picture: not possible. This Talktome server does not send feed video to a Bridge. Update the server.";
+  }
+  const error = state.error || state.status?.error;
+  if (error) return `Picture: not possible. ${error}`;
+  if (!state.producers.size) return `Picture: waiting for a feed with video · ${feedVideoSlotName(deviceId)}`;
+  const status = state.status;
+  if (status?.state === "noPicture") return "Picture: the camera sends no picture";
+  if (status?.state !== "running") return "Picture: connecting…";
+  const name = state.producers.get(state.consumer?.producerId)?.speakerName;
+  return [
+    `Picture: running${name ? ` · ${name}` : ""}`,
+    `${status.codec} ${status.width}×${status.height}`,
+    status.fps ? `${Math.round(status.fps)} fps` : "",
+    feedVideoSlotName(deviceId),
+    status.audioDelayMs >= 1 ? `sound waits ${Math.round(status.audioDelayMs)} ms for it` : "",
+    state.producers.size > 1 ? `${state.producers.size} feeds have video, the first one is shown` : ""
+  ].filter(Boolean).join(" · ");
+}
+
+// The sound of a feed shares this name with its picture, so that the native side
+// keeps both in step. Other sound has none and never waits.
+function feedVideoSyncGroup(session, appData) {
+  const isFeed = String(appData?.type || "").toLowerCase() === "feed";
+  return isFeed && getFeedVideoSetting(session.port) && feedVideoState(session).supported
+    ? `${session.port.id}:feed:${appData.id}`
+    : null;
+}
+
+function addFeedVideoProducer(session, payload) {
+  const producerId = String(payload?.producerId || "");
+  const state = feedVideoState(session);
+  // The server can announce the same producer twice.
+  if (!producerId || !state.supported || state.producers.has(producerId)) return;
+  state.producers.set(producerId, payload);
+  state.retryAt = 0;
+  void syncFeedVideo(session);
+}
+
+function removeFeedVideoProducer(session, { producerId = null, consumerId = null } = {}) {
+  const state = session.feedVideo;
+  if (!state) return false;
+  const id = producerId ? String(producerId)
+    : consumerId && String(state.consumer?.consumerId) === String(consumerId) ? state.consumer.producerId : "";
+  if (!state.producers.delete(id)) return false;
+  state.retryAt = 0;
+  void syncFeedVideo(session);
+  return true;
+}
+
+// Brings the native output in line with the setting and the announced feeds. Runs
+// one after the other for each session. A fault here never touches the sound.
+function syncFeedVideo(session) {
+  const state = feedVideoState(session);
+  state.queue = state.queue
+    .then(() => reconcileFeedVideo(session, state))
+    .catch((error) => {
+      state.error = String(error?.message || error);
+      state.retryAt = Date.now() + FEED_VIDEO_RETRY_MS;
+    })
+    .then(() => renderManagedBridgePorts());
+  return state.queue;
+}
+
+async function reconcileFeedVideo(session, state) {
+  const portId = session.port.id;
+  const active = Boolean(session.ready && session.sessionId && state.supported && !state.ended);
+  const deviceId = active ? getFeedVideoDevice(session.port).deviceId : "";
+  if (state.consumer && (!deviceId || state.deviceId !== deviceId || !state.producers.has(state.consumer.producerId))) {
+    await stopFeedVideoConsumer(session, state);
+  }
+  if (state.deviceId && state.deviceId !== deviceId) {
+    state.deviceId = "";
+    state.status = null;
+    await invoke("stop_feed_video_output", { portId });
+  }
+  if (!deviceId) {
+    state.error = "";
+    return;
+  }
+  if (state.retryAt > Date.now()) return;
+  if (!state.deviceId) {
+    await invoke("start_feed_video_output", { request: { portId, deviceId, label: String(session.port.label || "") } });
+    state.deviceId = deviceId;
+  }
+  const next = state.producers.keys().next().value;
+  if (!state.consumer && next) await startFeedVideoConsumer(session, state, next);
+  state.error = "";
+  state.retryAt = 0;
+}
+
+async function startFeedVideoConsumer(session, state, producerId) {
+  const portId = session.port.id;
+  const consumer = { producerId, consumerId: null, streamId: `${portId}:picture:${producerId}` };
+  state.consumer = consumer;
+  try {
+    const port = await invoke("reserve_feed_video", { portId, streamId: consumer.streamId });
+    const created = await bridgeApi("POST", managedSessionPath(session, "/consumers"), {
+      producerId, port, rtpHandshake: true
+    });
+    consumer.consumerId = created.id;
+    const parameters = created.rtpParameters || {};
+    const mimeType = (codec) => String(codec.mimeType || "").toLowerCase();
+    const codec = (parameters.codecs || []).find((entry) => ["video/vp8", "video/h264"].includes(mimeType(entry)));
+    if (!codec) throw new Error(`The Bridge cannot decode ${parameters.codecs?.[0]?.mimeType || "this video"}`);
+    if (!created.transport?.ip || !parameters.encodings?.[0]?.ssrc) throw new Error("The server sent no address for the video");
+    const again = (parameters.codecs || []).find((entry) => (
+      mimeType(entry) === "video/rtx" && Number(entry.parameters?.apt) === Number(codec.payloadType)
+    ));
+    const orientation = (parameters.headerExtensions || []).find((entry) => entry.uri === "urn:3gpp:video-orientation");
+    await invoke("activate_feed_video", {
+      request: {
+        portId,
+        streamId: consumer.streamId,
+        codec: codec.mimeType,
+        payloadType: Number(codec.payloadType),
+        ssrc: Number(parameters.encodings[0].ssrc),
+        rtxPayloadType: again ? Number(again.payloadType) : null,
+        rtxSsrc: parameters.encodings[0].rtx?.ssrc ?? null,
+        orientationId: orientation ? Number(orientation.id) : null,
+        syncGroup: `${portId}:feed:${state.producers.get(producerId)?.appData?.id ?? producerId}`,
+        handshakeIp: created.transport.ip,
+        handshakePort: Number(created.transport.port)
+      }
+    });
+    await bridgeApi("POST", managedSessionPath(session, `/consumers/${encodeURIComponent(created.id)}/resume`), {});
+  } catch (error) {
+    await stopFeedVideoConsumer(session, state);
+    // The feed can end while it is being connected. Its end is announced, too.
+    if (/producer not found|not available to this bridge/i.test(String(error?.message || error))) state.producers.delete(producerId);
+    else throw error;
+  }
+}
+
+async function stopFeedVideoConsumer(session, state) {
+  const consumer = state.consumer;
+  state.consumer = null;
+  await invoke("stop_feed_video", { portId: session.port.id, streamId: consumer.streamId }).catch(() => {});
+  // The end of the session closes it on the server, too.
+  if (consumer.consumerId && session.sessionId && !state.ended) {
+    await bridgeApi("DELETE", managedSessionPath(session, `/consumers/${encodeURIComponent(consumer.consumerId)}`)).catch(() => {});
+  }
+}
+
+// Before the session ends. The next one begins with a new state.
+async function stopFeedVideo(session) {
+  const state = session.feedVideo;
+  if (!state) return;
+  state.ended = true;
+  await syncFeedVideo(session);
+  session.feedVideo = null;
+}
+
+async function applyFeedVideoSetting(session) {
+  if (!session?.ready || session.starting) return;
+  const state = feedVideoState(session);
+  if (getFeedVideoSetting(session.port) && !state.requested) {
+    // The server decides when a session begins whether it gets video.
+    await startManagedSession(session.port, { reuse: true, reason: "feed-video-on" });
+  } else {
+    state.retryAt = 0;
+    await syncFeedVideo(session);
+  }
+}
+
+function handleFeedVideoOutputChange(event) {
+  const control = event.target;
+  if (!(control instanceof HTMLSelectElement) || !control.matches("[data-feed-video-output]")) return;
+  const key = control.closest("[data-managed-port-key]")?.dataset.managedPortKey;
+  const port = (managedBridgeConfig?.ports || []).find((entry) => bridgePortKey(entry) === key);
+  // WebView2 sends `input` and later `change` for one choice.
+  if (!port || control.value === getFeedVideoSetting(port)) return;
+  saveFeedVideoSetting(port, control.value);
+  renderManagedBridgePorts();
+  void applyFeedVideoSetting(managedSessions.get(key));
+}
+
+async function auditFeedVideo() {
+  if (feedVideoAuditRunning || !invoke || bridgeQuitting) return;
+  const sessions = [...managedSessions.values()].filter((session) => (
+    session.ready && !session.starting && (getFeedVideoSetting(session.port) || session.feedVideo?.deviceId)
+  ));
+  if (!sessions.length) return;
+  feedVideoAuditRunning = true;
+  try {
+    const statuses = await invoke("get_feed_video_status");
+    for (const session of sessions) {
+      const state = feedVideoState(session);
+      state.status = statuses.find((entry) => entry.portId === session.port.id) || null;
+      if (state.deviceId && !state.status) {
+        // The native side lost the output, for example after a reload of this window.
+        state.deviceId = "";
+        state.retryAt = 1;
+      }
+      const wantsSession = getFeedVideoSetting(session.port) && !state.requested;
+      if (wantsSession || (state.retryAt && state.retryAt <= Date.now())) await applyFeedVideoSetting(session);
+    }
+  } catch (error) {
+    console.warn("feed video status failed", error);
+  } finally {
+    feedVideoAuditRunning = false;
+    renderManagedBridgePorts();
+  }
+}
+
 async function startManagedConsumer(session, producerPayload) {
+  if (isVideoProducer(producerPayload)) {
+    addFeedVideoProducer(session, producerPayload);
+    return;
+  }
   if (!bridgePortHasOutput(session.port) || session.port.output?.deviceId === "bridge:none") return;
   const producerId = String(producerPayload?.producerId || "");
   if (!producerId || session.outputs.has(producerId)) return;
@@ -1943,7 +2252,8 @@ async function startManagedConsumer(session, producerPayload) {
       request: {
         streamId,
         assignment: session.port.output,
-        audioLevel: getManagedAudioLevel(session.port, 'output')
+        audioLevel: getManagedAudioLevel(session.port, 'output'),
+        syncGroup: feedVideoSyncGroup(session, output.appData)
       }
     });
     const consumer = await bridgeApi("POST", managedSessionPath(session, "/consumers"), {
@@ -1970,6 +2280,7 @@ async function startManagedConsumer(session, producerPayload) {
         clockRate: Number(codec.clockRate || 48000),
         channels: Number(codec.channels || 2),
         fmtp: codecParametersToFmtp(codec.parameters),
+        ssrc: consumer.rtpParameters?.encodings?.[0]?.ssrc ?? null,
         ...handshake
       }
     });
@@ -1996,6 +2307,7 @@ async function startManagedConsumer(session, producerPayload) {
 }
 
 async function stopManagedConsumer(session, { producerId = null, consumerId = null } = {}) {
+  if (removeFeedVideoProducer(session, { producerId, consumerId })) return;
   const entry = [...session.outputs.values()].find((candidate) => (
     (producerId && String(candidate.producerId) === String(producerId))
     || (consumerId && String(candidate.consumerId) === String(consumerId))
@@ -3215,13 +3527,18 @@ async function startManagedSession(port, { reuse = false, silentRetry = false, r
     if (outputUnavailableReason) {
       throw new Error(outputUnavailableReason);
     }
+    const feedVideo = feedVideoState(session);
+    feedVideo.requested = Boolean(getFeedVideoSetting(port));
     const registered = await bridgeApi("POST", "/api/v1/bridge/sessions", {
       bridgeId: managedBridgeConfig.bridgeId,
       portId: port.id,
       userId: port.kind === "feed" ? null : port.userId,
-      feedId: port.kind === "feed" ? port.feedId : null
+      feedId: port.kind === "feed" ? port.feedId : null,
+      ...(feedVideo.requested ? { feedVideo: true } : {})
     });
     session.sessionId = registered.sessionId;
+    // An older server does not know the field and goes on with the sound alone.
+    feedVideo.supported = feedVideo.requested && registered.feedVideo === true;
     session.panelSettings = registered.panelSettings || { revision: 0, storage: {} };
     for (const rawState of registered.targetAudioStates || []) {
       const state = normalizeManagedTargetAudioState(rawState);
@@ -3240,6 +3557,7 @@ async function startManagedSession(port, { reuse = false, silentRetry = false, r
     }
     session.ready = true;
     await startManagedVideoPath(session);
+    if (feedVideo.supported) void syncFeedVideo(session);
     recordManagedLifecycle(
       session,
       "session-ready",
@@ -3271,6 +3589,7 @@ async function startManagedSession(port, { reuse = false, silentRetry = false, r
 async function stopManagedSession(session, { remove = true, reason = "client-stop" } = {}) {
   stopManagedEventStream(session);
   await stopManagedVideoPath(session);
+  await stopFeedVideo(session);
   for (const output of [...session.outputs.values()]) {
     await stopManagedConsumer(session, output).catch(() => {});
   }
@@ -3579,6 +3898,9 @@ function startManagedTimers() {
   }
   if (!managedRetryTimer) {
     managedRetryTimer = window.setInterval(retryDueManagedSessions, 1_000);
+  }
+  if (!feedVideoAuditTimer) {
+    feedVideoAuditTimer = window.setInterval(auditFeedVideo, FEED_VIDEO_AUDIT_MS);
   }
   if (!managedLevelTriggerTimer) {
     managedLevelTriggerTimer = window.setInterval(processManagedLevelTriggers, MANAGED_LEVEL_TRIGGER_POLL_MS);
@@ -4454,6 +4776,8 @@ omtRuntimeLink?.addEventListener("click", openOmtInformation);
 autostartInput.addEventListener("change", setAutostartState);
 bridgePorts?.addEventListener("change", handleManagedPortControlChange);
 bridgePorts?.addEventListener("input", handleManagedPortControlChange);
+bridgePorts?.addEventListener("change", handleFeedVideoOutputChange);
+bridgePorts?.addEventListener("input", handleFeedVideoOutputChange);
 bridgePorts?.addEventListener('click', handleManagedAudioClick);
 bridgePorts?.addEventListener('input', handleManagedAudioInput);
 bridgePorts?.addEventListener('change', handleManagedAudioInput);
@@ -4528,6 +4852,7 @@ window.addEventListener("beforeunload", () => {
   if (managedInventoryTimer) window.clearInterval(managedInventoryTimer);
   if (managedRetryTimer) window.clearInterval(managedRetryTimer);
   if (managedLevelTriggerTimer) window.clearInterval(managedLevelTriggerTimer);
+  if (feedVideoAuditTimer) window.clearInterval(feedVideoAuditTimer);
   if (bridgeSettingsApplyTimer) window.clearTimeout(bridgeSettingsApplyTimer);
   for (const timer of managedPortAutoSaveTimers.values()) window.clearTimeout(timer);
   for (const session of managedSessions.values()) {
