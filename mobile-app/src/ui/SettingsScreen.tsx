@@ -804,6 +804,17 @@ function DebugSettingsPage() {
 
   return (
     <>
+      <SettingsSection title="Connection diagnostics">
+        <SettingsSwitchRow
+          label="Send connection events"
+          value={store.connectionDiagnosticsEnabled}
+          onValueChange={(value) => session.setConnectionDiagnostics(value)}
+        />
+        <SettingsFootnote>
+          Share network type, app state and connection changes with this server for this session.
+          Up to 24 events wait in memory during outages. Turning this off clears pending events.
+        </SettingsFootnote>
+      </SettingsSection>
       <SettingsSection title="App">
         <SettingsRow label="Version" value={clientVersion || 'Unknown'} />
         <SettingsRow label="Build" value={clientBuild || 'Unknown'} />

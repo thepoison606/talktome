@@ -499,7 +499,7 @@ export class BackgroundCoordinator {
     this.appStateSubscription?.remove();
     this.c.noteConnectionCueBackground(AppState.currentState !== 'active');
     this.appStateSubscription = AppState.addEventListener('change', (next) => {
-      this.c.noteConnectionCueBackground(next !== 'active');
+      this.c.noteConnectionCueBackground(next !== 'active', next);
       // shouldDisconnectForAppStateChange is false for background and inactive.
       // Lock screen and Home must keep the session. The call stays so a future
       // change to that policy is the only way disconnect runs from AppState.

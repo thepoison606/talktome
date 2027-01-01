@@ -7,6 +7,8 @@ function setup(options: { paused?: () => boolean } = {}) {
   let tick: (() => void) | null = null;
   const replies: Array<(error: unknown, reply: unknown) => void> = [];
   const changes: boolean[] = [];
+  const gaps: number[] = [];
+  const restored: number[] = [];
   const socket: HeartbeatSocket = {
     connected: true,
     emitHealth(_timeoutMs, onReply) {
@@ -23,12 +25,16 @@ function setup(options: { paused?: () => boolean } = {}) {
       tick = null;
     },
     isPaused: options.paused,
+    onTimerGap: ms => gaps.push(ms),
+    onReplyRestored: () => restored.push(time),
   });
   return {
     health,
     socket,
     replies,
     changes,
+    gaps,
+    restored,
     advance(ms: number) {
       time += ms;
       tick?.();
@@ -55,6 +61,19 @@ describe('server heartbeat', () => {
       fixture.advance(500);
     }
     expect(fixture.changes).toEqual([true, false, true]);
+  });
+
+  it('only reports recovery after a fresh reply, even if a timer gap resets the warning', () => {
+    const f = setup();
+    f.health.start();
+    for (let i = 0; i < 4; i++) f.advance(500);
+    f.advance(5000);
+    expect(f.gaps).toEqual([5000]);
+    expect(f.restored).toEqual([]);
+    f.replies.at(-1)?.(null, true);
+    f.advance(500);
+    f.replies.at(-1)?.(null, true);
+    expect(f.restored).toEqual([7000]);
   });
 
   it('stays quiet while replies keep arriving', () => {
@@ -103,6 +122,7 @@ describe('server heartbeat', () => {
     fixture.replies[0]?.(null, true);
     fixture.advance(5000);
     expect(fixture.changes).toEqual([]);
+    expect(fixture.gaps).toEqual([5000]);
     for (let i = 0; i < 3; i += 1) {
       fixture.advance(500);
     }

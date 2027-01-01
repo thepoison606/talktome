@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { createConnectionDiagnostics } from '../session/connectionDiagnostics';
 import { connectionHealth } from '../session/connectionHealth';
 import { createConnectionCues } from '../session/connectionCues';
 import { SignalingClient, SignalingConnectCancelledError, type SignalingConnectionState } from './client';
@@ -132,6 +133,55 @@ describe('signaling connection lifecycle', () => {
     stateChanged.mockClear();
     queuedConnect.forEach(listener => listener());
     expect(stateChanged).not.toHaveBeenCalled();
+  });
+
+  it.each(['ios', 'android'])('buffers %s diagnostics until the current socket registers', async platform => {
+    const signaling = new SignalingClient('https://example.test', () => ({}), platform);
+    clients.push(signaling);
+    const diagnostics = createConnectionDiagnostics({
+      context: () => ({ appState: 'active', send: 'connected', receive: 'connected' }),
+      send: event => signaling.reportConnectionDiagnostic(event),
+    });
+    const pending = signaling.connect();
+    const socket = sockets[0]!;
+    const received = vi.fn();
+    socket.on('media-transport-event', received);
+    socket.serverConnect();
+    await pending;
+    const user = { id: 1, name: 'Viewer', kind: 'user' } as const;
+    let acknowledge!: (result: { ok: boolean }) => void;
+    socket.on('register-user', (_, reply) => { acknowledge = reply; });
+    const stale = signaling.register(user);
+    socket.connected = false;
+    socket.emit('disconnect', 'transport close');
+    diagnostics.record('socket-disconnected', 'transport close');
+    vi.advanceTimersByTime(1000);
+    socket.id = 'new-socket';
+    socket.serverConnect();
+    acknowledge({ ok: true });
+    await stale;
+    diagnostics.flush();
+    expect(received).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(19000);
+    diagnostics.record('socket-connected');
+    expect(received).not.toHaveBeenCalled();
+    const current = signaling.register(user);
+    acknowledge({ ok: true });
+    await current;
+    diagnostics.flush();
+    expect(received.mock.calls.map(([payload]) => payload.state)).toEqual(['socket-disconnected', 'socket-connected']);
+    const [first, second] = received.mock.calls.map(([payload]) => {
+      expect(payload.event).toBe('mobile-recovery');
+      expect(payload.detail.length).toBeLessThanOrEqual(500);
+      return JSON.parse(payload.detail);
+    });
+    expect(first).toMatchObject({ platform, reason: 'transport close' });
+    expect(second.at - first.at).toBe(20000);
+    socket.connected = false;
+    socket.emit('disconnect', 'ping timeout');
+    socket.serverConnect();
+    diagnostics.record('recovery-started');
+    expect(received).toHaveBeenCalledTimes(2);
   });
 
   it('still reconnects automatically after an established connection drops', async () => {

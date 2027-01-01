@@ -12,6 +12,24 @@ export function nativeNetworkType(value: unknown, connected?: boolean): string |
   const types: Record<string, string> = { WIFI: 'wifi', CELLULAR: 'cellular', ETHERNET: 'ethernet', VPN: 'vpn', BLUETOOTH: 'bluetooth', OTHER: 'other' };
   return typeof value === 'string' ? types[value] ?? null : null;
 }
+
+// The periodic device report also supplies a snapshot if native events are unavailable.
+export function observeNativeNetwork(onChange: (type: string | null) => void): () => void {
+  type Reading = { type?: unknown; isConnected?: boolean };
+  try {
+    const native = requireNativeModule<{
+      addListener(event: 'onNetworkStateChanged', listener: (value: Reading) => void): { remove(): void };
+    }>('ExpoNetwork');
+    const listener = native.addListener('onNetworkStateChanged', reading => {
+      onChange(nativeNetworkType(reading.type, reading.isConnected));
+    });
+    return () => listener.remove();
+  } catch {
+    // Older preview builds can lack the native module.
+    return () => {};
+  }
+}
+
 async function optionalNativeCall(moduleName: string, method: string): Promise<unknown> {
   try {
     const native = requireNativeModule(moduleName) as Record<string, () => Promise<unknown>>;

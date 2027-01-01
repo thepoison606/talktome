@@ -46,6 +46,8 @@ vi.mock('../signaling/client', async importOriginal => ({ ...await importOrigina
   disconnect() {}
   async connect() { return mocks.connect(); }
   async register() { return mocks.registration; }
+  reportConnectionDiagnostic = vi.fn(() => true);
+  reportDeviceStatus() {}
   async setActiveProduction(id: number | null) { mocks.order.push(`announce:${id}`); return id ?? 1; }
   emitPanelReport() {}
   emitTargetAudioSnapshot() {}
@@ -479,6 +481,59 @@ describe('panel registration in the native session', () => {
     mocks.order = []; await internal.handleReconnect();
     expect(mocks.order).toEqual(['stop-old-media', 'restore-audio', 'announce:8', 'rebuild']);
     expect(useSessionStore.getState().productionId).toBe(8); expect(c.media).toBeNull();
+  });
+
+  it('only reports after opt-in, deduplicates socket and media changes and clears on opt-out', async () => {
+    const { c, internal } = fixture();
+    await internal.finishIdentity(identity, false);
+    const signaling = c.signaling!;
+    const report = vi.mocked(signaling.reportConnectionDiagnostic);
+    expect(useSessionStore.getState().connectionDiagnosticsEnabled).toBe(false);
+    c.noteConnectionCueBackground(true, 'background');
+    expect(report).not.toHaveBeenCalled();
+
+    c.setConnectionDiagnostics(true);
+    c.setConnectionDiagnostics(true);
+    c.noteConnectionCueBackground(true, 'background');
+    useSessionStore.setState({ recvTransportState: 'failed' });
+    c.noteTransportConnection();
+    c.noteTransportConnection();
+    signaling.handlers.onStateChange?.({ status: 'disconnected', reason: 'ping timeout' });
+    signaling.handlers.onStateChange?.({ status: 'failed', message: 'ping timeout' });
+    expect(report.mock.calls.map(([entry]) => entry.state)).toEqual([
+      'diagnostics-enabled', 'app-state-changed', 'media-state-changed', 'socket-disconnected',
+    ]);
+    expect(report.mock.calls[2]?.[0]).toMatchObject({ appState: 'background', receive: 'failed' });
+
+    report.mockReturnValue(false);
+    c.noteConnectionCueBackground(false, 'active');
+    c.setConnectionDiagnostics(false);
+    report.mockClear().mockReturnValue(true);
+    await internal.handleReconnect();
+    expect(report).not.toHaveBeenCalled();
+    c.setConnectionDiagnostics(true);
+    expect(report).toHaveBeenCalledOnce();
+    c.setConnectionDiagnostics(false);
+  });
+
+  it('keeps diagnostics across same-account reauthentication but isolates servers and users', async () => {
+    const { c, internal } = fixture();
+    await internal.finishIdentity(identity, false);
+    c.setConnectionDiagnostics(true);
+    vi.mocked(c.signaling!.reportConnectionDiagnostic).mockReturnValue(false);
+    c.noteConnectionCueBackground(true, 'background');
+    await internal.finishIdentity(identity, false);
+    expect(c.signaling!.reportConnectionDiagnostic).toHaveBeenCalledWith(expect.objectContaining({
+      state: 'app-state-changed', appState: 'background',
+    }));
+    await internal.finishIdentity({ ...identity, id: 2 }, false);
+    expect(useSessionStore.getState().connectionDiagnosticsEnabled).toBe(false);
+    expect(c.signaling!.reportConnectionDiagnostic).not.toHaveBeenCalled();
+    c.setConnectionDiagnostics(true);
+    useSessionStore.setState({ serverAddress: 'https://another.test' });
+    await internal.finishIdentity({ ...identity, id: 2 }, false);
+    expect(useSessionStore.getState().connectionDiagnosticsEnabled).toBe(false);
+    expect(c.signaling!.reportConnectionDiagnostic).not.toHaveBeenCalled();
   });
 
   it('ignores stale connection and reconnect reports from a replaced signaling client', async () => {

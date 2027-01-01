@@ -95,6 +95,7 @@ export type SessionUiState = {
   mediaIceError: string | null;
   mediaReady: boolean;
   /** TalkToMe 1.5.6 heartbeat: the socket still looks up, but acks have stopped. */
+  connectionDiagnosticsEnabled: boolean;
   serverHeartbeatInterrupted: boolean;
   /** Set when a heard feed fails to open. Cleared on the next successful resync. */
   audioNotice: string;
@@ -196,6 +197,7 @@ export const initialState: SessionUiState = {
   recvIceState: 'idle',
   mediaIceError: null,
   mediaReady: false,
+  connectionDiagnosticsEnabled: false,
   serverHeartbeatInterrupted: false,
   audioNotice: '',
   fgsRunning: false,
