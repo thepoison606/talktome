@@ -111,8 +111,95 @@ pub struct OmtInputRuntime {
 }
 
 pub struct OmtOutputRuntime {
+    sender: Arc<OmtSender>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// One OMT source, shared by sound and picture. Destroyed with its last user.
+struct OmtSender {
+    api: Arc<OmtApi>,
+    instance: OmtInstance,
+    /// When the sound began. libomt counts its time stamps from there.
+    started: OnceLock<Instant>,
+}
+// SAFETY: libomt locks sound and picture of a sender separately, and each kind
+// has exactly one sending thread here.
+unsafe impl Send for OmtSender {}
+unsafe impl Sync for OmtSender {}
+
+impl OmtSender {
+    fn create(source_name: &str) -> Result<Self, String> {
+        let api = load_api()?;
+        let name =
+            CString::new(source_name).map_err(|_| "OMT output name contains NUL".to_string())?;
+        let instance = unsafe { (api.send_create)(name.as_ptr(), 0) };
+        if instance.is_null() {
+            return Err(format!("failed to create OMT sender {source_name}"));
+        }
+        let sender = Self {
+            api,
+            instance,
+            started: OnceLock::new(),
+        };
+        let mut address: [c_char; 1024] = [0; 1024];
+        let length = unsafe {
+            (sender.api.send_get_address)(instance, address.as_mut_ptr(), address.len() as i32)
+        };
+        if length <= 0 {
+            return Err("OMT sender did not publish a source address".to_string());
+        }
+        eprintln!(
+            "[omt] published source {}",
+            c_string(address.as_ptr()).unwrap_or_else(|| source_name.to_string())
+        );
+        Ok(sender)
+    }
+}
+
+impl Drop for OmtSender {
+    fn drop(&mut self) {
+        unsafe { (self.api.send_destroy)(self.instance) }
+    }
+}
+
+impl crate::network_audio::PictureSender for OmtSender {
+    fn send(&self, uyvy: &[u8]) -> Result<(), String> {
+        use crate::video_picture::{BYTES, HEIGHT, STRIDE, WIDTH};
+        if uyvy.len() != BYTES {
+            return Err("unexpected picture size".into());
+        }
+        let Some(started) = self.started.get() else {
+            return Ok(()); // no sound block went out yet
+        };
+        let mut frame = OmtMediaFrame {
+            frame_type: 2,
+            // On the time line of the sound: -1 would start a second one at 0.
+            timestamp: (started.elapsed().as_nanos() / 100) as i64,
+            codec: i32::from_le_bytes(*b"UYVY"),
+            width: WIDTH as i32,
+            height: HEIGHT as i32,
+            stride: STRIDE as i32,
+            flags: 0,
+            frame_rate_n: crate::feed_video::FRAME_RATE as i32,
+            frame_rate_d: 1,
+            aspect_ratio: WIDTH as f32 / HEIGHT as f32,
+            color_space: 709,
+            sample_rate: 0,
+            channels: 0,
+            samples_per_channel: 0,
+            data: uyvy.as_ptr().cast_mut().cast(), // libomt only reads it
+            data_length: BYTES as i32,
+            compressed_data: ptr::null_mut(),
+            compressed_length: 0,
+            frame_metadata: ptr::null_mut(),
+            frame_metadata_length: 0,
+        };
+        if unsafe { (self.api.send)(self.instance, &mut frame) } < 0 {
+            return Err("OMT sender rejected a picture".to_string());
+        }
+        Ok(())
+    }
 }
 
 impl OmtApi {
@@ -733,7 +820,8 @@ impl OmtOutputRuntime {
             }
         });
         match startup_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(sender)) => Ok(Self {
+                sender,
                 stop,
                 thread: Some(handle),
             }),
@@ -751,6 +839,12 @@ impl OmtOutputRuntime {
     }
 }
 
+impl OmtOutputRuntime {
+    pub fn picture_sender(&self) -> Arc<dyn crate::network_audio::PictureSender> {
+        self.sender.clone()
+    }
+}
+
 impl Drop for OmtOutputRuntime {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -764,43 +858,10 @@ fn run_omt_output(
     source_name: &str,
     sources: Arc<Mutex<HashMap<String, BridgeOutputMixerSource>>>,
     stop: Arc<AtomicBool>,
-    startup: SyncSender<Result<(), String>>,
+    startup: SyncSender<Result<Arc<OmtSender>, String>>,
 ) -> Result<(), String> {
-    let api = load_api()?;
-    let source_name =
-        CString::new(source_name).map_err(|_| "OMT output name contains NUL".to_string())?;
-    let sender = unsafe { (api.send_create)(source_name.as_ptr(), 0) };
-    if sender.is_null() {
-        let error = format!(
-            "failed to create OMT sender {}",
-            source_name.to_string_lossy()
-        );
-        let _ = startup.send(Err(error.clone()));
-        return Err(error);
-    }
-    let _guard = OmtSenderGuard {
-        api: Arc::clone(&api),
-        sender,
-    };
-    let mut published_address = [0_i8; 1024];
-    let address_length = unsafe {
-        (api.send_get_address)(
-            sender,
-            published_address.as_mut_ptr(),
-            published_address.len() as i32,
-        )
-    };
-    if address_length <= 0 {
-        let error = "OMT sender did not publish a source address".to_string();
-        let _ = startup.send(Err(error.clone()));
-        return Err(error);
-    }
-    eprintln!(
-        "[omt] published source {}",
-        c_string(published_address.as_ptr())
-            .unwrap_or_else(|| source_name.to_string_lossy().into_owned())
-    );
-    let _ = startup.send(Ok(()));
+    let sender = Arc::new(OmtSender::create(source_name)?);
+    let _ = startup.send(Ok(Arc::clone(&sender)));
 
     while !stop.load(Ordering::SeqCst) {
         let mut planar = mix_output_frame(&sources, OMT_SEND_FRAMES);
@@ -826,23 +887,13 @@ fn run_omt_output(
             frame_metadata: ptr::null_mut(),
             frame_metadata_length: 0,
         };
-        let result = unsafe { (api.send)(sender, &mut frame) };
+        let result = unsafe { (sender.api.send)(sender.instance, &mut frame) };
+        sender.started.get_or_init(Instant::now);
         if result < 0 {
             return Err("OMT sender rejected an audio frame".to_string());
         }
     }
     Ok(())
-}
-
-struct OmtSenderGuard {
-    api: Arc<OmtApi>,
-    sender: OmtInstance,
-}
-
-impl Drop for OmtSenderGuard {
-    fn drop(&mut self) {
-        unsafe { (self.api.send_destroy)(self.sender) }
-    }
 }
 
 fn mix_output_frame(
@@ -1064,14 +1115,7 @@ pub(crate) mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let sender_stop = Arc::clone(&stop);
         let sender = thread::spawn(move || {
-            let api = load_api().expect("OMT Runtime required");
-            let name = CString::new("Talktome Video OMT Test").unwrap();
-            let sender = unsafe { (api.send_create)(name.as_ptr(), 0) };
-            assert!(!sender.is_null());
-            let _guard = OmtSenderGuard {
-                api: Arc::clone(&api),
-                sender,
-            };
+            let sender = OmtSender::create("Talktome Video OMT Test").expect("OMT Runtime required");
             let mut pixels = vec![180u8; 1280 * 720 * 4];
             let mut next = Instant::now();
             let mut frame_number = 0usize;
@@ -1108,7 +1152,7 @@ pub(crate) mod tests {
                     frame_metadata: ptr::null_mut(),
                     frame_metadata_length: 0,
                 };
-                assert!(unsafe { (api.send)(sender, &mut frame) } >= 0);
+                assert!(unsafe { (sender.api.send)(sender.instance, &mut frame) } >= 0);
                 next += Duration::from_nanos(1_000_000_000 / 30);
                 thread::sleep(next.saturating_duration_since(Instant::now()));
             }

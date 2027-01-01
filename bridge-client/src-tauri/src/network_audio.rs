@@ -23,6 +23,21 @@ pub enum NetworkAudioOutputRuntime {
     Omt(omt::OmtOutputRuntime),
 }
 
+/// Sends pictures (`video_picture::BYTES` of UYVY) through the network source
+/// that already carries the sound of an output slot.
+pub trait PictureSender: Send + Sync {
+    fn send(&self, uyvy: &[u8]) -> Result<(), String>;
+}
+
+impl NetworkAudioOutputRuntime {
+    pub fn picture_sender(&self) -> Arc<dyn PictureSender> {
+        match self {
+            Self::Ndi(runtime) => runtime.picture_sender(),
+            Self::Omt(runtime) => runtime.picture_sender(),
+        }
+    }
+}
+
 pub struct InputStartRequest {
     pub timing: Option<Arc<Mutex<crate::media_timing::AudioTimeline>>>,
     pub device_id: String,

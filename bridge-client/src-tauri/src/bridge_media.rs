@@ -169,6 +169,10 @@ pub struct ReserveBridgeOutputRequest {
     pub assignment: BridgeChannelAssignment,
     #[serde(default)]
     pub audio_level: PortAudioLevel,
+    /// Set for the sound of a feed whose picture this port outputs: the sound
+    /// then follows the picture with the same group. See `av_sync`.
+    #[serde(default)]
+    pub sync_group: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -188,6 +192,8 @@ pub struct ActivateBridgeOutputRequest {
     pub fmtp: Option<String>,
     pub handshake_ip: Option<String>,
     pub handshake_port: Option<u16>,
+    #[serde(default)]
+    pub ssrc: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -315,6 +321,7 @@ struct BridgeInputRuntime {
 }
 
 struct BridgeOutputRuntime {
+    relay: Option<crate::feed_audio::FeedAudioRelay>,
     mixer_key: OutputMixerKey,
     audio_gain: Arc<AudioGain>,
     child: Arc<Mutex<Child>>,
@@ -452,6 +459,36 @@ impl BridgeMediaManager {
             .output_endpoints
             .insert(request.endpoint_id.trim().to_string(), mixer_key);
         Ok(status_from(&state))
+    }
+
+    /// Opens a network slot for a picture, with its sound channel if nothing uses
+    /// it yet, and keeps it open until `release_output_endpoint`.
+    pub fn open_picture_slot(
+        &self,
+        endpoint_id: &str,
+        device_id: &str,
+    ) -> Result<Arc<dyn network_audio::PictureSender>, String> {
+        if !network_audio::is_output_device(device_id) {
+            return Err("Choose an NDI or OMT output for the picture".to_string());
+        }
+        let assignment = BridgeChannelAssignment {
+            device_id: device_id.trim().to_string(),
+            left_channel: 1,
+            right_channel: 2,
+        };
+        self.ensure_output_endpoint(EnsureBridgeOutputEndpointRequest {
+            endpoint_id: endpoint_id.to_string(),
+            assignment: assignment.clone(),
+        })?;
+        let state = self.lock()?;
+        match state
+            .mixers
+            .get(&OutputMixerKey::from_assignment(&assignment))
+            .map(|mixer| &mixer.stream)
+        {
+            Some(BridgeOutputStreamRuntime::Network(runtime)) => Ok(runtime.picture_sender()),
+            _ => Err("The output slot is not open".to_string()),
+        }
     }
 
     pub fn release_output_endpoint(
@@ -1067,17 +1104,38 @@ impl BridgeOutputRuntime {
             socket,
         } = pending;
         let audio_gain = Arc::new(AudioGain::new(pending_request.audio_level));
+        let mut server = None;
         match (
             request.handshake_ip.as_deref().map(str::trim),
             request.handshake_port,
         ) {
             (Some(host), Some(handshake_port)) if !host.is_empty() && handshake_port > 0 => {
-                send_output_handshake(&socket, host, handshake_port)?;
+                server = Some(send_output_handshake(&socket, host, handshake_port)?);
             }
             (None, None) => {}
             _ => return Err("bridge RTP handshake destination is incomplete".to_string()),
         }
-        drop(socket);
+        let sync = pending_request
+            .sync_group
+            .as_deref()
+            .map(crate::av_sync::AvSync::for_group);
+        let (relay, port) = if sync.is_some() {
+            let relay = crate::feed_audio::FeedAudioRelay::start(
+                socket,
+                server,
+                request.payload_type,
+                request.ssrc,
+            )?;
+            let port = relay.decoder_port;
+            (Some(relay), port)
+        } else {
+            drop(socket);
+            (None, port)
+        };
+        let mut playout = relay
+            .as_ref()
+            .zip(sync)
+            .map(|(relay, sync)| relay.playout(sync, output_sample_rate));
 
         let output_sample_rate = output_sample_rate.to_string();
         let fmtp_line = request
@@ -1219,13 +1277,16 @@ impl BridgeOutputRuntime {
                 reader_gain.process(&mut pending_bytes[..complete_bytes], &mut previous_gain, meter_scale, false);
                 reader_decoded_frames.fetch_add((complete_bytes / 8) as u64, Ordering::Relaxed);
                 reader_decoded_bytes.fetch_add(complete_bytes as u64, Ordering::Relaxed);
-                if let Ok(mut queue) = reader_queue.lock() {
-                    for frame in pending_bytes[..complete_bytes].chunks_exact(8) {
-                        queue.push_back(StereoFrame {
-                            left: f32::from_le_bytes(frame[0..4].try_into().unwrap_or([0; 4])),
-                            right: f32::from_le_bytes(frame[4..8].try_into().unwrap_or([0; 4])),
-                        });
-                    }
+                let frames = pending_bytes[..complete_bytes]
+                    .chunks_exact(8)
+                    .map(|frame| StereoFrame {
+                        left: f32::from_le_bytes(frame[0..4].try_into().unwrap_or([0; 4])),
+                        right: f32::from_le_bytes(frame[4..8].try_into().unwrap_or([0; 4])),
+                    });
+                if let Some(playout) = playout.as_mut() {
+                    playout.push(frames.collect(), &reader_queue);
+                } else if let Ok(mut queue) = reader_queue.lock() {
+                    queue.extend(frames);
                     while queue.len() > OUTPUT_QUEUE_LIMIT_FRAMES {
                         queue.pop_front();
                     }
@@ -1234,6 +1295,7 @@ impl BridgeOutputRuntime {
             }
         });
         Ok(Self {
+            relay,
             mixer_key,
             audio_gain,
             child,
@@ -1258,10 +1320,15 @@ impl BridgeOutputRuntime {
         if let Some(stderr_reader) = self.stderr_reader.take() {
             let _ = stderr_reader.join();
         }
+        self.relay.take();
     }
 }
 
-fn send_output_handshake(socket: &UdpSocket, host: &str, port: u16) -> Result<(), String> {
+pub(crate) fn send_output_handshake(
+    socket: &UdpSocket,
+    host: &str,
+    port: u16,
+) -> Result<std::net::SocketAddr, String> {
     if host.is_empty() || port == 0 {
         return Err("bridge RTP handshake destination is required".to_string());
     }
@@ -1283,7 +1350,7 @@ fn send_output_handshake(socket: &UdpSocket, host: &str, port: u16) -> Result<()
             thread::sleep(Duration::from_millis(OUTPUT_HANDSHAKE_INTERVAL_MS));
         }
     }
-    Ok(())
+    Ok(destination)
 }
 
 fn build_rtcp_receiver_report(ssrc: u32) -> [u8; 8] {

@@ -448,7 +448,7 @@ fn scale_bgra(input: &[u8], width: usize, height: usize) -> (Vec<u8>, usize, usi
     }
     (output, w, h)
 }
-fn packetize_h264(
+pub(crate) fn packetize_h264(
     annex_b: &[u8],
     sequence: &mut u16,
     timestamp: u32,

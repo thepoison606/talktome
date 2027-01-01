@@ -26,6 +26,8 @@ const NDI_FRAME_TYPE_ERROR: i32 = 4;
 const NDI_RECV_COLOR_FORMAT_FASTEST: i32 = 100;
 const NDI_RECV_BANDWIDTH_AUDIO_ONLY: i32 = 10;
 const NDI_FOURCC_FLTP: i32 = i32::from_le_bytes(*b"FLTp");
+const NDI_FOURCC_UYVY: i32 = i32::from_le_bytes(*b"UYVY");
+const NDI_FRAME_FORMAT_PROGRESSIVE: i32 = 1;
 const NDI_TIMECODE_SYNTHESIZE: i64 = i64::MAX;
 const NDI_CAPTURE_TIMEOUT_MS: u32 = 100;
 const NDI_INITIAL_DISCOVERY_WAIT: Duration = Duration::from_secs(2);
@@ -127,6 +129,7 @@ type RecvFreeAudioFn = unsafe extern "C" fn(NdiInstance, *const NdiAudioFrameV3)
 type SendCreateFn = unsafe extern "C" fn(*const NdiSendCreate) -> NdiInstance;
 type SendDestroyFn = unsafe extern "C" fn(NdiInstance);
 type SendAudioFn = unsafe extern "C" fn(NdiInstance, *const NdiAudioFrameV3);
+type SendVideoFn = unsafe extern "C" fn(NdiInstance, *const NdiVideoFrame);
 type SendSourceNameFn = unsafe extern "C" fn(NdiInstance) -> *const NdiSource;
 
 struct NdiApi {
@@ -145,6 +148,8 @@ struct NdiApi {
     send_create: SendCreateFn,
     send_destroy: SendDestroyFn,
     send_audio: SendAudioFn,
+    // Optional, so that a runtime without it still carries sound.
+    send_video: Option<SendVideoFn>,
     send_source_name: SendSourceNameFn,
 }
 
@@ -177,8 +182,98 @@ pub struct NdiInputRuntime {
 }
 
 pub struct NdiOutputRuntime {
+    sender: Arc<NdiSender>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// One NDI source. Sound and picture share this instance, so they appear as one
+/// source on the network. The instance is destroyed when its last user is gone,
+/// which is always after both sending threads have ended.
+struct NdiSender {
+    api: Arc<NdiApi>,
+    instance: NdiInstance,
+    name: String,
+}
+// SAFETY: NDI allows sending sound and picture of one instance from different
+// threads ("If you are submitting audio and video of separate threads ...", NDI
+// SDK, NDI-Send). Each kind has exactly one sending thread here.
+unsafe impl Send for NdiSender {}
+unsafe impl Sync for NdiSender {}
+
+impl NdiSender {
+    fn create(source_name: &str) -> Result<Self, String> {
+        let api = NdiApi::load()?;
+        let name =
+            CString::new(source_name).map_err(|_| "NDI output name contains NUL".to_string())?;
+        let settings = NdiSendCreate {
+            ndi_name: name.as_ptr(),
+            groups: ptr::null(),
+            // The picture thread keeps the frame rate itself. With the clock of
+            // the SDK on top, a picture could wait for up to one more frame.
+            clock_video: false,
+            clock_audio: true,
+        };
+        let instance = unsafe { (api.send_create)(&settings) };
+        if instance.is_null() {
+            return Err(format!("failed to create NDI sender {source_name}"));
+        }
+        let sender = Self {
+            api,
+            instance,
+            name: source_name.to_string(),
+        };
+        let actual_source = unsafe { (sender.api.send_source_name)(instance) };
+        if actual_source.is_null() {
+            return Err("NDI sender did not publish a source name".to_string());
+        }
+        eprintln!(
+            "[ndi] published source {}",
+            c_string(unsafe { (*actual_source).ndi_name }).unwrap_or_else(|| sender.name.clone())
+        );
+        Ok(sender)
+    }
+}
+
+impl Drop for NdiSender {
+    fn drop(&mut self) {
+        unsafe { (self.api.send_destroy)(self.instance) }
+    }
+}
+
+impl crate::network_audio::PictureSender for NdiSender {
+    fn send(&self, uyvy: &[u8]) -> Result<(), String> {
+        use crate::video_picture::{BYTES, HEIGHT, STRIDE, WIDTH};
+        let send_video = self
+            .api
+            .send_video
+            .ok_or("This NDI Runtime cannot send video; install the current NDI Tools")?;
+        if uyvy.len() != BYTES {
+            return Err("unexpected picture size".into());
+        }
+        let frame = NdiVideoFrame {
+            width: WIDTH as i32,
+            height: HEIGHT as i32,
+            // 4:2:2, which NDI takes as BT.709 above 720x576.
+            fourcc: NDI_FOURCC_UYVY,
+            frame_rate_n: crate::feed_video::FRAME_RATE as i32,
+            frame_rate_d: 1,
+            aspect_ratio: 0.0, // square pixels
+            frame_format: NDI_FRAME_FORMAT_PROGRESSIVE,
+            // As for the sound: the SDK then stamps both from the system clock
+            // and keeps them in step.
+            timecode: NDI_TIMECODE_SYNTHESIZE,
+            data: uyvy.as_ptr().cast_mut(), // the SDK only reads it
+            stride: STRIDE as i32,
+            metadata: ptr::null(),
+            timestamp: 0,
+        };
+        // Synchronous: when it returns, the SDK does not use the buffer any more.
+        // Without a receiver it returns at once and keeps the last picture for
+        // the next receiver that connects.
+        unsafe { send_video(self.instance, &frame) };
+        Ok(())
+    }
 }
 
 impl NdiApi {
@@ -212,6 +307,7 @@ impl NdiApi {
                 send_create: load_symbol(&library, b"NDIlib_send_create\0")?,
                 send_destroy: load_symbol(&library, b"NDIlib_send_destroy\0")?,
                 send_audio: load_symbol(&library, b"NDIlib_send_send_audio_v3\0")?,
+                send_video: load_symbol(&library, b"NDIlib_send_send_video_v2\0").ok(),
                 send_source_name: load_symbol(&library, b"NDIlib_send_get_source_name\0")?,
                 _library: library,
                 runtime_path,
@@ -969,7 +1065,8 @@ impl NdiOutputRuntime {
             }
         });
         match startup_rx.recv_timeout(Duration::from_secs(4)) {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(sender)) => Ok(Self {
+                sender,
                 stop,
                 thread: Some(handle),
             }),
@@ -987,6 +1084,12 @@ impl NdiOutputRuntime {
     }
 }
 
+impl NdiOutputRuntime {
+    pub fn picture_sender(&self) -> Arc<dyn crate::network_audio::PictureSender> {
+        self.sender.clone()
+    }
+}
+
 impl Drop for NdiOutputRuntime {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -1000,39 +1103,10 @@ fn run_ndi_output(
     source_name: &str,
     sources: Arc<Mutex<std::collections::HashMap<String, BridgeOutputMixerSource>>>,
     stop: Arc<AtomicBool>,
-    startup: SyncSender<Result<(), String>>,
+    startup: SyncSender<Result<Arc<NdiSender>, String>>,
 ) -> Result<(), String> {
-    let api = NdiApi::load()?;
-    let source_name =
-        CString::new(source_name).map_err(|_| "NDI output name contains NUL".to_string())?;
-    let settings = NdiSendCreate {
-        ndi_name: source_name.as_ptr(),
-        groups: ptr::null(),
-        clock_video: false,
-        clock_audio: true,
-    };
-    let sender = unsafe { (api.send_create)(&settings) };
-    if sender.is_null() {
-        let error = format!(
-            "failed to create NDI sender {}",
-            source_name.to_string_lossy()
-        );
-        let _ = startup.send(Err(error.clone()));
-        return Err(error);
-    }
-    let _guard = NdiSenderGuard { api: &api, sender };
-    let actual_source = unsafe { (api.send_source_name)(sender) };
-    if actual_source.is_null() {
-        let error = "NDI sender did not publish a source name".to_string();
-        let _ = startup.send(Err(error.clone()));
-        return Err(error);
-    }
-    eprintln!(
-        "[ndi] published source {}",
-        c_string(unsafe { (*actual_source).ndi_name })
-            .unwrap_or_else(|| source_name.to_string_lossy().into_owned())
-    );
-    let _ = startup.send(Ok(()));
+    let sender = Arc::new(NdiSender::create(source_name)?);
+    let _ = startup.send(Ok(Arc::clone(&sender)));
     while !stop.load(Ordering::SeqCst) {
         let mut planar = vec![0.0_f32; NDI_SEND_FRAMES * 2];
         let active_sources = sources
@@ -1094,20 +1168,9 @@ fn run_ndi_output(
             metadata: ptr::null(),
             timestamp: 0,
         };
-        unsafe { (api.send_audio)(sender, &frame) };
+        unsafe { (sender.api.send_audio)(sender.instance, &frame) };
     }
     Ok(())
-}
-
-struct NdiSenderGuard<'a> {
-    api: &'a NdiApi,
-    sender: NdiInstance,
-}
-
-impl Drop for NdiSenderGuard<'_> {
-    fn drop(&mut self) {
-        unsafe { (self.api.send_destroy)(self.sender) }
-    }
 }
 
 fn rms_milli_db(sum_squares: f64, sample_count: usize) -> i32 {
@@ -1146,6 +1209,32 @@ pub(crate) mod tests {
         let retained = retained.upgrade().expect("NDI Runtime must remain loaded");
         assert!(Arc::ptr_eq(&retained, &NdiApi::load().unwrap()));
         assert!(!retained.version_string().unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn frames_match_the_64_bit_c_abi_of_the_sdk() {
+        use std::mem::{offset_of, size_of};
+        // NDIlib_video_frame_v2_t
+        assert_eq!(size_of::<NdiVideoFrame>(), 72);
+        assert_eq!(offset_of!(NdiVideoFrame, fourcc), 8);
+        assert_eq!(offset_of!(NdiVideoFrame, aspect_ratio), 20);
+        assert_eq!(offset_of!(NdiVideoFrame, frame_format), 24);
+        assert_eq!(offset_of!(NdiVideoFrame, timecode), 32);
+        assert_eq!(offset_of!(NdiVideoFrame, data), 40);
+        assert_eq!(offset_of!(NdiVideoFrame, stride), 48);
+        assert_eq!(offset_of!(NdiVideoFrame, metadata), 56);
+        assert_eq!(offset_of!(NdiVideoFrame, timestamp), 64);
+        // NDIlib_audio_frame_v3_t
+        assert_eq!(size_of::<NdiAudioFrameV3>(), 64);
+        assert_eq!(offset_of!(NdiAudioFrameV3, timecode), 16);
+        assert_eq!(offset_of!(NdiAudioFrameV3, fourcc), 24);
+        assert_eq!(offset_of!(NdiAudioFrameV3, data), 32);
+        assert_eq!(offset_of!(NdiAudioFrameV3, channel_stride_bytes), 40);
+        // NDIlib_send_create_t
+        assert_eq!(size_of::<NdiSendCreate>(), 24);
+        assert_eq!(offset_of!(NdiSendCreate, clock_video), 16);
+        assert_eq!(offset_of!(NdiSendCreate, clock_audio), 17);
+        assert_eq!(NDI_FOURCC_UYVY, 0x5956_5955);
     }
 
     #[test]
@@ -1292,20 +1381,8 @@ pub(crate) mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let sender_stop = Arc::clone(&stop);
         let sender = thread::spawn(move || {
-            let api = NdiApi::load().expect("NDI Runtime required");
-            let name = CString::new("Talktome Video NDI Test").unwrap();
-            let settings = NdiSendCreate {
-                ndi_name: name.as_ptr(),
-                groups: ptr::null(),
-                clock_video: false,
-                clock_audio: false,
-            };
-            let sender = unsafe { (api.send_create)(&settings) };
-            assert!(!sender.is_null());
-            let _guard = NdiSenderGuard { api: &api, sender };
-            type SendVideo = unsafe extern "C" fn(NdiInstance, *const NdiVideoFrame);
-            let send: SendVideo =
-                unsafe { *api._library.get(b"NDIlib_send_send_video_v2\0").unwrap() };
+            let sender = NdiSender::create("Talktome Video NDI Test").expect("NDI Runtime required");
+            let send = sender.api.send_video.unwrap();
             let mut pixels = vec![180u8; 1280 * 720 * 4];
             let mut next = Instant::now();
             let mut frame_number = 0usize;
@@ -1335,7 +1412,7 @@ pub(crate) mod tests {
                     timestamp: 0,
                 };
                 unsafe {
-                    send(sender, &frame);
+                    send(sender.instance, &frame);
                 };
                 next += Duration::from_nanos(1_000_000_000 / 30);
                 thread::sleep(next.saturating_duration_since(Instant::now()));

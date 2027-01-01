@@ -3,6 +3,8 @@ mod av_sync;
 mod input_noise;
 mod bridge_media;
 mod credentials;
+mod feed_audio;
+mod feed_video;
 mod media_timing;
 mod model;
 mod ndi;
@@ -782,6 +784,52 @@ fn get_bridge_video_status(
     manager.status()
 }
 
+#[tauri::command(async)]
+fn start_feed_video_output(
+    request: feed_video::StartFeedVideoOutputRequest,
+    manager: tauri::State<'_, feed_video::FeedVideoManager>,
+    media: tauri::State<'_, BridgeMediaManager>,
+) -> Result<(), String> {
+    manager.start_output(request, &media)
+}
+#[tauri::command(async)]
+fn stop_feed_video_output(
+    port_id: String,
+    manager: tauri::State<'_, feed_video::FeedVideoManager>,
+    media: tauri::State<'_, BridgeMediaManager>,
+) -> Result<(), String> {
+    manager.stop_output(&port_id, &media)
+}
+#[tauri::command(async)]
+fn reserve_feed_video(
+    port_id: String,
+    stream_id: String,
+    manager: tauri::State<'_, feed_video::FeedVideoManager>,
+) -> Result<u16, String> {
+    manager.reserve(&port_id, stream_id)
+}
+#[tauri::command(async)]
+fn activate_feed_video(
+    request: feed_video::ActivateFeedVideoRequest,
+    manager: tauri::State<'_, feed_video::FeedVideoManager>,
+) -> Result<(), String> {
+    manager.activate(request)
+}
+#[tauri::command(async)]
+fn stop_feed_video(
+    port_id: String,
+    stream_id: String,
+    manager: tauri::State<'_, feed_video::FeedVideoManager>,
+) -> Result<(), String> {
+    manager.stop_source(&port_id, &stream_id)
+}
+#[tauri::command(async)]
+fn get_feed_video_status(
+    manager: tauri::State<'_, feed_video::FeedVideoManager>,
+) -> Result<Vec<feed_video::FeedVideoStatus>, String> {
+    manager.status()
+}
+
 #[tauri::command]
 fn start_bridge_input(
     request: StartBridgeInputRequest,
@@ -857,9 +905,11 @@ fn set_bridge_port_audio_level(
 #[tauri::command]
 fn stop_all_bridge_media(
     video: tauri::State<'_, video_media::VideoManager>,
+    feed_video: tauri::State<'_, feed_video::FeedVideoManager>,
     manager: tauri::State<'_, BridgeMediaManager>,
 ) -> Result<BridgeMediaStatus, String> {
     video.stop_all()?;
+    feed_video.stop_all(&manager)?;
     manager.stop_all()
 }
 
@@ -1215,6 +1265,7 @@ pub fn run() {
         .manage(BridgeMediaManager::default())
         .manage(BridgePresence::default())
         .manage(video_media::VideoManager::default())
+        .manage(feed_video::FeedVideoManager::default())
         .manage(BridgeEventStreamManager::default())
         .manage(WindowFocusGuard::default())
         .manage(TrayToggleGuard::default())
@@ -1354,6 +1405,12 @@ pub fn run() {
             start_bridge_video,
             stop_bridge_video,
             get_bridge_video_status,
+            start_feed_video_output,
+            stop_feed_video_output,
+            reserve_feed_video,
+            activate_feed_video,
+            stop_feed_video,
+            get_feed_video_status,
             start_bridge_event_stream,
             suppress_window_focus_hide,
             stop_all_audio_probe_ports,
